@@ -76,6 +76,15 @@ struct PlayGlideApp: App {
                 }
                 .disabled(workspace.updateStatus == .checking)
             }
+            CommandGroup(replacing: .appSettings) {
+                Button("Настройки (панель)") {
+                    workspace.toggleSettingsPanel()
+                }
+                .keyboardShortcut(",", modifiers: [.command])
+            }
+            CommandMenu("Options") {
+                LumoraOptionsMenu(workspace: workspace)
+            }
             CommandMenu("Language / 语言") {
                 Picker("Language / 语言", selection: $language) {
                     ForEach(AppLanguage.allCases, id: \.self) { option in
@@ -94,15 +103,10 @@ struct PlayGlideApp: App {
                 }
                 .keyboardShortcut(.return, modifiers: [.command])
                 .disabled(workspace.state == .stopping || (!workspace.active && !workspace.canStart))
-                Button(
-                    workspace.inspectorVisible
-                        ? interfaceLanguage.text("隐藏设置栏", "Hide Inspector")
-                        : interfaceLanguage.text("显示设置栏", "Show Inspector")
-                ) {
-                    workspace.inspectorVisible.toggle()
+                Button("Показать / скрыть панель настроек") {
+                    workspace.toggleSettingsPanel()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
-                .disabled(workspace.previewOnly)
                 Button(
                     workspace.previewExpanded
                         ? interfaceLanguage.text("恢复工作区", "Restore Workspace")
@@ -138,19 +142,6 @@ struct PlayGlideApp: App {
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
                 .disabled(!workspace.draft.audioEnabled && workspace.applied?.audioEnabled != true)
-                Divider()
-                Button(interfaceLanguage.text("直通 · 关闭补帧", "Passthrough · Interpolation Off")) {
-                    workspace.selectQuickProfile(interpolation: .off)
-                }
-                .keyboardShortcut("0", modifiers: [.command])
-                Button(interfaceLanguage.text("2× 高清补帧（1080p 引擎）", "2× High Detail (1080p Engine)")) {
-                    workspace.selectQuickProfile(interpolation: .double, hybridQuality: .hd1080)
-                }
-                .keyboardShortcut("1", modifiers: [.command])
-                Button(interfaceLanguage.text("2× 极速补帧（720p 引擎）", "2× Low Latency (720p Engine)")) {
-                    workspace.selectQuickProfile(interpolation: .double, hybridQuality: .fast720)
-                }
-                .keyboardShortcut("2", modifiers: [.command])
                 if BuildFeatures.developerUI {
                     Divider()
                     Button(interfaceLanguage.text("开发者性能诊断", "Developer Diagnostics")) {
@@ -158,6 +149,86 @@ struct PlayGlideApp: App {
                     }
                 }
             }
+        }
+    }
+}
+
+
+/// Lumora: Console Link-style "Options" menu in the menu bar, reachable in fullscreen too.
+struct LumoraOptionsMenu: View {
+    @Bindable var workspace: WorkspaceModel
+
+    private var enhance: EnhanceModel { EnhanceModel.shared }
+
+    private func enhanceBinding<T>(_ keyPath: WritableKeyPath<EnhanceParams, T>) -> Binding<T> {
+        Binding(
+            get: { EnhanceModel.shared.params[keyPath: keyPath] },
+            set: { EnhanceModel.shared.params[keyPath: keyPath] = $0 })
+    }
+
+    private var superSamplingLevel: Binding<Int> {
+        Binding(
+            get: {
+                let p = EnhanceModel.shared.params
+                return EnhanceParams.superSamplingPresets.firstIndex {
+                    abs($0.0 - p.sharpen) < 0.001 && abs($0.1 - p.antiAlias) < 0.001
+                } ?? -1
+            },
+            set: { EnhanceModel.shared.applySuperSamplingPreset($0) })
+    }
+
+    private var hdrBoostLevel: Binding<Int> {
+        Binding(
+            get: { Int((EnhanceModel.shared.params.hdrBoost * 4).rounded()) },
+            set: { EnhanceModel.shared.params.hdrBoost = Double($0) / 4 })
+    }
+
+    var body: some View {
+        Picker("Генерация кадров", selection: $workspace.lumoraFrameGeneration) {
+            ForEach(LumoraFrameGeneration.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        Picker(
+            "Апскейл",
+            selection: Binding(
+                get: { workspace.draft.upscaling },
+                set: { workspace.draft.upscaling = $0 })
+        ) {
+            Text("Выкл").tag(UpscalingStrategy.off)
+            Text("MetalFX").tag(UpscalingStrategy.metalFXSpatial)
+        }
+        .disabled(workspace.availableUpscalingTargets.isEmpty)
+        Divider()
+        Toggle("Улучшение картинки", isOn: enhanceBinding(\.enabled))
+        Picker("Супердискретизация", selection: superSamplingLevel) {
+            Text("Выкл").tag(0)
+            Text("Низкая").tag(1)
+            Text("Средняя").tag(2)
+            Text("Высокая").tag(3)
+            Text("Ультра").tag(4)
+        }
+        Picker("Расширение яркости (HDR)", selection: hdrBoostLevel) {
+            Text("Выкл").tag(0)
+            Text("25%").tag(1)
+            Text("50%").tag(2)
+            Text("75%").tag(3)
+            Text("100%").tag(4)
+        }
+        Picker("Цветовое пространство", selection: enhanceBinding(\.colorSpace)) {
+            Text("Стандарт (sRGB)").tag(EnhanceColorSpace.standard)
+            Text("Display P3").tag(EnhanceColorSpace.displayP3)
+            Text("Adobe RGB").tag(EnhanceColorSpace.adobeRGB)
+            Text("Яркий (Vivid)").tag(EnhanceColorSpace.vivid)
+        }
+        Picker("Диапазон (Limited / Full)", selection: enhanceBinding(\.levels)) {
+            Text("Авто").tag(EnhanceLevels.auto)
+            Text("Расширить (блёклая картинка)").tag(EnhanceLevels.expand)
+            Text("Сжать (провалы в тенях)").tag(EnhanceLevels.compress)
+        }
+        Divider()
+        Button("Панель настроек и цветокоррекция") {
+            workspace.toggleSettingsPanel()
         }
     }
 }
