@@ -2764,8 +2764,8 @@ enum EnhanceColorSpace: Int, Codable, Sendable, CaseIterable {
 }
 
 struct EnhanceParams: Codable, Sendable, Equatable {
-    var sharpen: Double = 0.35
-    var antiAlias: Double = 0.5
+    var sharpen: Double = 0.5
+    var antiAlias: Double = 0.2
     var exposure: Double = 0
     var brightness: Double = 0
     var contrast: Double = 1
@@ -2779,6 +2779,10 @@ struct EnhanceParams: Codable, Sendable, Equatable {
     var levels: EnhanceLevels = .auto
     var colorSpace: EnhanceColorSpace = .displayP3
     var enabled: Bool = true
+
+    /// Super Sampling presets (sharpen, antiAlias): Off, Low, Medium, High, Ultra.
+    /// Sharpen 0.5 equals the strongest setting of the first build; 1.0 is twice as strong.
+    static let superSamplingPresets: [(Double, Double)] = [(0, 0), (0.2, 0.15), (0.35, 0.2), (0.5, 0.2), (0.75, 0.3)]
 
     /// True when the extra shader pass would change nothing, so it can be skipped entirely.
     var isPassIdentity: Bool {
@@ -2800,7 +2804,7 @@ struct EnhanceParams: Codable, Sendable, Equatable {
 }
 
 enum EnhanceStore {
-    static let defaultsKey = "PlayGlidePlus.enhance.v1"
+    static let defaultsKey = "Lumora.enhance.v2"
     static let colorSpaceChanged = Notification.Name("PlayGlidePlusEnhanceColorSpaceChanged")
     private static let state = Mutex<EnhanceParams>(loadFromDefaults())
 
@@ -2850,7 +2854,7 @@ final class EnhanceModel {
     }
 
     func applySuperSamplingPreset(_ level: Int) {
-        let presets: [(Double, Double)] = [(0, 0), (0.25, 0.35), (0.45, 0.55), (0.65, 0.75), (0.9, 1.0)]
+        let presets = EnhanceParams.superSamplingPresets
         let preset = presets[max(0, min(presets.count - 1, level))]
         params.sharpen = preset.0
         params.antiAlias = preset.1
@@ -3069,17 +3073,28 @@ final class EnhancePass {
         }
 
         // ---- Contrast-adaptive sharpening (AMD CAS style, ringing-clamped) ----
+        // Slider 0..1: the first half is the CAS range (0.5 == CAS maximum), the second half adds an
+        // extra detail boost on top, so 1.0 is roughly twice as strong as 0.5.
         float sharp = u.a.x;
         if (sharp > 0.001f) {
+            float casAmount = saturate(sharp * 2.0f);
+            float boost = saturate(sharp * 2.0f - 1.0f);
             float3 mn = min(rgb, min(min(cN, cS), min(cE, cW)));
             float3 mx = max(rgb, max(max(cN, cS), max(cE, cW)));
             float3 mnC = saturate(mn);
             float3 mxC = clamp(mx, 1e-4f, 1.0f);
             float3 amp = sqrt(saturate(min(mnC, 1.0f - mxC) / mxC));
-            float peak = -1.0f / mix(8.0f, 4.2f, saturate(sharp));
+            float peak = -1.0f / mix(8.0f, 4.2f, casAmount);
             float3 w = amp * peak;
             float3 sharpened = (rgb + w * (cN + cS + cE + cW)) / (1.0f + 4.0f * w);
-            rgb = clamp(sharpened, mn, mx);
+            if (boost > 0.001f) {
+                float3 avg = (cN + cS + cE + cW) * 0.25f;
+                sharpened += (sharpened - avg) * (boost * 1.1f);
+                float3 margin = (mx - mn) * (0.12f * boost);
+                rgb = clamp(sharpened, mn - margin, mx + margin);
+            } else {
+                rgb = clamp(sharpened, mn, mx);
+            }
         }
 
         // ---- Levels (limited/full range fix) ----
