@@ -123,7 +123,7 @@ struct WorkspaceView: View {
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 if !model.previewOnly {
-                    Text("PlayGlide")
+                    Text("Lumora")
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 4)
