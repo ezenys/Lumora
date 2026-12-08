@@ -1400,7 +1400,7 @@ enum PreviewContainerPolicy {
     /// (`maximumExtendedDynamicRangeColorComponentValue > 1.0`), avoiding DP 1.4 DSC sRGB <-> PQ
     /// mode-switch blackouts (`PLAYGLIDE_UNIFIED_EDR_CONTAINER=0` disables).
     static let unifiedEDRContainerEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_UNIFIED_EDR_CONTAINER"] != "0"
+        ProcessInfo.processInfo.environment["PLAYGLIDE_UNIFIED_EDR_CONTAINER"] == "1"
     static let defaultPreviewPixelFormat: MTLPixelFormat =
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_10BIT"] == "0" ? .bgra8Unorm : .bgr10a2Unorm
 
@@ -1792,7 +1792,7 @@ final class PreviewLayerContainerController: Sendable {
             layer.colorspace = PixelConverter.itur2100PQ
             layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ)
         } else {
-            layer.colorspace = PixelConverter.sRGB
+            layer.colorspace = EnhanceStore.current.resolvedColorSpace
             layer.edrMetadata = nil
         }
         CATransaction.commit()
@@ -1892,6 +1892,15 @@ final class MetalPreviewView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(enhanceColorSpaceChanged(_:)), name: EnhanceStore.colorSpaceChanged, object: nil)
+    }
+    @objc private func enhanceColorSpaceChanged(_ note: Notification) {
+        guard let metalLayer = layer as? CAMetalLayer, !metalLayer.wantsExtendedDynamicRangeContent else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.colorspace = EnhanceStore.current.resolvedColorSpace
+        CATransaction.commit()
     }
     required init?(coder: NSCoder) { nil }
     override var isOpaque: Bool { true }
@@ -1902,7 +1911,7 @@ final class MetalPreviewView: NSView {
         // All preview outputs write via MTLRenderCommandEncoder, allowing lossless TBDR
         // framebuffer compression and Apple Silicon fullscreen Direct-to-Display scanout.
         layer.framebufferOnly = true
-        layer.colorspace = PixelConverter.sRGB
+        layer.colorspace = EnhanceStore.current.resolvedColorSpace
         layer.displaySyncEnabled = true
         // Windowed macOS can retain a drawable across several display intervals.
         // Keep the native triple-buffer pool; bound app queueing separately.
@@ -2389,6 +2398,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
     private let vrrHarmonicPacingEnabled = PreviewDisplayTiming.vrrHarmonicPacingEnabled
     private let imageRenderer: PreviewImageRenderer?
+    private let enhancePass: EnhancePass?
     private var requestedFrameRateRange: PreviewFrameRateRange?
     private var maximumFPS: Float = 0
     private var active = false
@@ -2407,6 +2417,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         // Share the presentation command queue so Core Image and Metal encode on one serial timeline.
         let context = queue.map { CIContext(mtlCommandQueue: $0, options: [.cacheIntermediates: false]) }
         imageRenderer = device.flatMap { device in context.map { PreviewImageRenderer(device: device, context: $0) } }
+        enhancePass = device.map { EnhancePass(device: $0) }
         super.init()
     }
     func install() {
@@ -2645,9 +2656,18 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         do {
             imageRenderer.hdr10ReferencePQOverride = drawableContainer.referencePQ
             let fallbacksBefore = imageRenderer.deferredHybridFallbacks
+            let enhanceParams = EnhanceStore.current
+            let enhanceTarget: (any MTLTexture)? =
+                enhanceParams.isPassIdentity ? nil : enhancePass?.intermediateTexture(matching: texture)
             let reused = try imageRenderer.encode(
-                frame, compare: compare, pqOutput: effectivePQ, linearEDROutput: effectiveLinearEDR, to: texture,
-                command: command)
+                frame, compare: compare, pqOutput: effectivePQ, linearEDROutput: effectiveLinearEDR,
+                to: enhanceTarget ?? texture, command: command)
+            if let enhanceTarget, let enhancePass {
+                let containerMode = effectiveLinearEDR ? 2 : (effectivePQ ? 1 : 0)
+                enhancePass.encode(
+                    source: enhanceTarget, destination: texture, containerMode: containerMode,
+                    params: enhanceParams, command: command)
+            }
             let fallbackDelta = imageRenderer.deferredHybridFallbacks - fallbacksBefore
             if fallbackDelta > 0 {
                 mailbox.mutate(frame.generation) { $0.deferredHybridFallbacks += fallbackDelta }
@@ -2726,4 +2746,383 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             mailbox.mutate(frame.generation) { $0.error = AppText(error: error) }
         }
     }
+}
+
+// MARK: - PlayGlide Plus: picture enhancement (sharpening, anti-aliasing, color space, color grading)
+
+enum EnhanceLevels: Int, Codable, Sendable, CaseIterable {
+    case auto = 0
+    case expand = 1
+    case compress = 2
+}
+
+enum EnhanceColorSpace: Int, Codable, Sendable, CaseIterable {
+    case standard = 0
+    case displayP3 = 1
+    case adobeRGB = 2
+    case vivid = 3
+}
+
+struct EnhanceParams: Codable, Sendable, Equatable {
+    var sharpen: Double = 0.35
+    var antiAlias: Double = 0.5
+    var exposure: Double = 0
+    var brightness: Double = 0
+    var contrast: Double = 1
+    var gamma: Double = 1
+    var saturation: Double = 1
+    var vibrance: Double = 0
+    var temperature: Double = 0
+    var tint: Double = 0
+    var shadows: Double = 0
+    var highlights: Double = 0
+    var levels: EnhanceLevels = .auto
+    var colorSpace: EnhanceColorSpace = .displayP3
+    var enabled: Bool = true
+
+    /// True when the extra shader pass would change nothing, so it can be skipped entirely.
+    var isPassIdentity: Bool {
+        !enabled
+            || (sharpen < 0.001 && antiAlias < 0.001 && abs(exposure) < 0.001 && abs(brightness) < 0.001
+                && abs(contrast - 1) < 0.001 && abs(gamma - 1) < 0.001 && abs(saturation - 1) < 0.001
+                && abs(vibrance) < 0.001 && abs(temperature) < 0.001 && abs(tint) < 0.001
+                && abs(shadows) < 0.001 && abs(highlights) < 0.001 && levels == .auto && colorSpace != .vivid)
+    }
+
+    var resolvedColorSpace: CGColorSpace {
+        guard enabled else { return CGColorSpace(name: CGColorSpace.sRGB)! }
+        switch colorSpace {
+        case .standard: return CGColorSpace(name: CGColorSpace.sRGB)!
+        case .displayP3, .vivid: return CGColorSpace(name: CGColorSpace.displayP3)!
+        case .adobeRGB: return CGColorSpace(name: CGColorSpace.adobeRGB1998)!
+        }
+    }
+}
+
+enum EnhanceStore {
+    static let defaultsKey = "PlayGlidePlus.enhance.v1"
+    static let colorSpaceChanged = Notification.Name("PlayGlidePlusEnhanceColorSpaceChanged")
+    private static let state = Mutex<EnhanceParams>(loadFromDefaults())
+
+    static func loadFromDefaults() -> EnhanceParams {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+            let decoded = try? JSONDecoder().decode(EnhanceParams.self, from: data)
+        else { return EnhanceParams() }
+        return decoded
+    }
+
+    static var current: EnhanceParams { state.withLock { $0 } }
+
+    static func update(_ params: EnhanceParams) {
+        state.withLock { $0 = params }
+        if let data = try? JSONEncoder().encode(params) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class EnhanceModel {
+    static let shared = EnhanceModel()
+
+    private var storage: EnhanceParams
+
+    var params: EnhanceParams {
+        get { storage }
+        set {
+            let old = storage
+            guard newValue != old else { return }
+            storage = newValue
+            EnhanceStore.update(newValue)
+            if newValue.colorSpace != old.colorSpace || newValue.enabled != old.enabled {
+                NotificationCenter.default.post(name: EnhanceStore.colorSpaceChanged, object: nil)
+            }
+        }
+    }
+
+    private init() {
+        storage = EnhanceStore.current
+    }
+
+    func reset() {
+        params = EnhanceParams()
+    }
+
+    func applySuperSamplingPreset(_ level: Int) {
+        let presets: [(Double, Double)] = [(0, 0), (0.25, 0.35), (0.45, 0.55), (0.65, 0.75), (0.9, 1.0)]
+        let preset = presets[max(0, min(presets.count - 1, level))]
+        params.sharpen = preset.0
+        params.antiAlias = preset.1
+    }
+}
+
+private struct EnhanceUniforms {
+    var a: SIMD4<Float>  // sharpen, antiAlias, containerMode, bt2020 luma
+    var b: SIMD4<Float>  // exposure EV, brightness, contrast, gamma
+    var c: SIMD4<Float>  // saturation, vibrance, temperature, tint
+    var d: SIMD4<Float>  // shadows, highlights, levels, vivid
+    var e: SIMD4<Float>  // texel.x, texel.y, 0, 0
+}
+
+/// Full-screen post pass: FXAA-style edge anti-aliasing, contrast-adaptive sharpening and color grading,
+/// executed on the finished preview image right before presentation.
+final class EnhancePass {
+    private let device: any MTLDevice
+    private var library: (any MTLLibrary)?
+    private var failed = false
+    private var pipelines: [UInt: any MTLRenderPipelineState] = [:]
+    private var intermediate: (any MTLTexture)?
+
+    init(device: any MTLDevice) {
+        self.device = device
+    }
+
+    /// Returns a scratch texture the regular renderer can draw into, or nil when the pass is unavailable.
+    func intermediateTexture(matching target: any MTLTexture) -> (any MTLTexture)? {
+        guard !failed, pipeline(for: target.pixelFormat) != nil else { return nil }
+        if let existing = intermediate, existing.width == target.width, existing.height == target.height,
+            existing.pixelFormat == target.pixelFormat
+        {
+            return existing
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: target.pixelFormat, width: target.width, height: target.height, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        intermediate = device.makeTexture(descriptor: descriptor)
+        return intermediate
+    }
+
+    private func pipeline(for format: MTLPixelFormat) -> (any MTLRenderPipelineState)? {
+        if let cached = pipelines[format.rawValue] { return cached }
+        guard !failed else { return nil }
+        do {
+            if library == nil {
+                library = try device.makeLibrary(source: EnhancePass.shaderSource, options: nil)
+            }
+            guard let library,
+                let vertex = library.makeFunction(name: "plusEnhanceVertex"),
+                let fragment = library.makeFunction(name: "plusEnhanceFragment")
+            else {
+                failed = true
+                return nil
+            }
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertex
+            descriptor.fragmentFunction = fragment
+            descriptor.colorAttachments[0].pixelFormat = format
+            let state = try device.makeRenderPipelineState(descriptor: descriptor)
+            pipelines[format.rawValue] = state
+            return state
+        } catch {
+            print("PlayGlidePlus: enhance pipeline failed: \(error)")
+            failed = true
+            return nil
+        }
+    }
+
+    /// Encodes source -> destination. containerMode: 0 = SDR gamma-encoded, 1 = BT.2020 PQ, 2 = linear EDR.
+    @discardableResult
+    func encode(
+        source: any MTLTexture, destination: any MTLTexture, containerMode: Int, params: EnhanceParams,
+        command: any MTLCommandBuffer
+    ) -> Bool {
+        guard let state = pipeline(for: destination.pixelFormat) else { return false }
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = destination
+        descriptor.colorAttachments[0].loadAction = .dontCare
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else { return false }
+        var uniforms = EnhanceUniforms(
+            a: SIMD4(Float(params.sharpen), Float(params.antiAlias), Float(containerMode), containerMode == 0 ? 0 : 1),
+            b: SIMD4(Float(params.exposure), Float(params.brightness), Float(params.contrast), Float(params.gamma)),
+            c: SIMD4(Float(params.saturation), Float(params.vibrance), Float(params.temperature), Float(params.tint)),
+            d: SIMD4(
+                Float(params.shadows), Float(params.highlights), Float(params.levels.rawValue),
+                params.colorSpace == .vivid ? 1 : 0),
+            e: SIMD4(1 / Float(max(1, source.width)), 1 / Float(max(1, source.height)), 0, 0))
+        encoder.setRenderPipelineState(state)
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<EnhanceUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
+    static let shaderSource = #"""
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct EnhanceUniforms {
+        float4 a;
+        float4 b;
+        float4 c;
+        float4 d;
+        float4 e;
+    };
+    struct EnhanceVertexOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+    constexpr sampler enhanceSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    vertex EnhanceVertexOut plusEnhanceVertex(uint vid [[vertex_id]]) {
+        float2 p = float2(float((vid << 1) & 2), float(vid & 2));
+        EnhanceVertexOut out;
+        out.position = float4(p * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+        out.uv = p;
+        return out;
+    }
+
+    static inline float3 srgbEOTF(float3 v) {
+        float3 a = abs(v);
+        float3 lo = a / 12.92f;
+        float3 hi = powr((a + 0.055f) / 1.055f, float3(2.4f));
+        return sign(v) * select(hi, lo, a <= 0.04045f);
+    }
+    static inline float3 srgbOETF(float3 l) {
+        float3 a = abs(l);
+        float3 lo = a * 12.92f;
+        float3 hi = 1.055f * powr(a, float3(1.0f / 2.4f)) - 0.055f;
+        return sign(l) * select(hi, lo, a <= 0.0031308f);
+    }
+    static inline float3 pqToLinear100(float3 v) {
+        const float m1 = 0.1593017578125f, m2 = 78.84375f, c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+        float3 p = powr(clamp(v, 0.0f, 1.0f), float3(1.0f / m2));
+        float3 num = max(p - c1, 0.0f);
+        float3 den = max(c2 - c3 * p, 1e-6f);
+        return powr(num / den, float3(1.0f / m1)) * 100.0f;
+    }
+    static inline float3 linear100ToPQ(float3 l) {
+        const float m1 = 0.1593017578125f, m2 = 78.84375f, c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+        float3 y = clamp(l * 0.01f, 0.0f, 1.0f);
+        float3 ym1 = powr(y, float3(m1));
+        return powr((c1 + c2 * ym1) / (1.0f + c3 * ym1), float3(m2));
+    }
+    // Container value -> perceptual (sRGB-like) display value, 1.0f = SDR white.
+    static inline float3 toDisplay(float3 v, int mode) {
+        if (mode == 1) return srgbOETF(pqToLinear100(v));
+        if (mode == 2) return srgbOETF(max(v, 0.0f));
+        return v;
+    }
+    static inline float3 fromDisplay(float3 d, int mode) {
+        if (mode == 1) return linear100ToPQ(max(srgbEOTF(d), 0.0f));
+        if (mode == 2) return max(srgbEOTF(d), 0.0f);
+        return saturate(d);
+    }
+    static inline float lumaOf(float3 c, bool bt2020) {
+        return bt2020 ? dot(c, float3(0.2627f, 0.6780f, 0.0593f)) : dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    }
+    static inline float3 fetchD(texture2d<float, access::sample> t, float2 uv, int mode) {
+        return toDisplay(t.sample(enhanceSampler, uv).rgb, mode);
+    }
+
+    fragment float4 plusEnhanceFragment(
+        EnhanceVertexOut in [[stage_in]],
+        texture2d<float, access::sample> src [[texture(0)]],
+        constant EnhanceUniforms &u [[buffer(0)]]
+    ) {
+        int mode = int(u.a.z + 0.5f);
+        bool bt2020 = u.a.w > 0.5f;
+        float2 texel = u.e.xy;
+        float2 uv = (floor(in.position.xy) + 0.5f) * texel;
+
+        float3 cM = fetchD(src, uv, mode);
+        float3 cN = fetchD(src, uv + float2(0.0f, -texel.y), mode);
+        float3 cS = fetchD(src, uv + float2(0.0f, texel.y), mode);
+        float3 cE = fetchD(src, uv + float2(texel.x, 0.0f), mode);
+        float3 cW = fetchD(src, uv + float2(-texel.x, 0.0f), mode);
+        float3 rgb = cM;
+
+        // ---- Edge anti-aliasing (FXAA-style, luma-directed blur along detected edges) ----
+        float aa = u.a.y;
+        if (aa > 0.001f) {
+            float3 cNW = fetchD(src, uv + float2(-texel.x, -texel.y), mode);
+            float3 cNE = fetchD(src, uv + float2(texel.x, -texel.y), mode);
+            float3 cSW = fetchD(src, uv + float2(-texel.x, texel.y), mode);
+            float3 cSE = fetchD(src, uv + float2(texel.x, texel.y), mode);
+            float lM = lumaOf(cM, bt2020);
+            float lNW = lumaOf(cNW, bt2020), lNE = lumaOf(cNE, bt2020);
+            float lSW = lumaOf(cSW, bt2020), lSE = lumaOf(cSE, bt2020);
+            float lN = lumaOf(cN, bt2020), lS = lumaOf(cS, bt2020);
+            float lE = lumaOf(cE, bt2020), lW = lumaOf(cW, bt2020);
+            float lMin = min(lM, min(min(min(lNW, lNE), min(lSW, lSE)), min(min(lN, lS), min(lE, lW))));
+            float lMax = max(lM, max(max(max(lNW, lNE), max(lSW, lSE)), max(max(lN, lS), max(lE, lW))));
+            float range = lMax - lMin;
+            if (range >= max(0.0312f, lMax * 0.125f)) {
+                float2 dir;
+                dir.x = -((lNW + lNE) - (lSW + lSE));
+                dir.y = ((lNW + lSW) - (lNE + lSE));
+                float dirReduce = max((lNW + lNE + lSW + lSE) * (0.25f * 0.125f), 1.0f / 128.0f);
+                float rcpDirMin = 1.0f / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+                dir = clamp(dir * rcpDirMin, float2(-8.0f), float2(8.0f)) * texel;
+                float3 rgbA = 0.5f * (fetchD(src, uv + dir * (1.0f / 3.0f - 0.5f), mode)
+                                   + fetchD(src, uv + dir * (2.0f / 3.0f - 0.5f), mode));
+                float3 rgbB = rgbA * 0.5f + 0.25f * (fetchD(src, uv - dir * 0.5f, mode)
+                                                 + fetchD(src, uv + dir * 0.5f, mode));
+                float lB = lumaOf(rgbB, bt2020);
+                float3 fx = (lB < lMin || lB > lMax) ? rgbA : rgbB;
+                float edgeW = saturate((range - 0.03f) * 6.0f);
+                rgb = mix(cM, fx, aa * edgeW);
+            }
+        }
+
+        // ---- Contrast-adaptive sharpening (AMD CAS style, ringing-clamped) ----
+        float sharp = u.a.x;
+        if (sharp > 0.001f) {
+            float3 mn = min(rgb, min(min(cN, cS), min(cE, cW)));
+            float3 mx = max(rgb, max(max(cN, cS), max(cE, cW)));
+            float3 mnC = saturate(mn);
+            float3 mxC = clamp(mx, 1e-4f, 1.0f);
+            float3 amp = sqrt(saturate(min(mnC, 1.0f - mxC) / mxC));
+            float peak = -1.0f / mix(8.0f, 4.2f, saturate(sharp));
+            float3 w = amp * peak;
+            float3 sharpened = (rgb + w * (cN + cS + cE + cW)) / (1.0f + 4.0f * w);
+            rgb = clamp(sharpened, mn, mx);
+        }
+
+        // ---- Levels (limited/full range fix) ----
+        int levels = int(u.d.z + 0.5f);
+        if (levels == 1) {
+            rgb = (rgb - 16.0f / 255.0f) * (255.0f / 219.0f);
+        } else if (levels == 2) {
+            rgb = rgb * (219.0f / 255.0f) + 16.0f / 255.0f;
+        }
+
+        // ---- Linear-light grading: exposure, white balance, saturation, vibrance ----
+        float3 lin = srgbEOTF(rgb);
+        lin *= exp2(u.b.x);
+        float temp = u.c.z;
+        float tint = u.c.w;
+        if (abs(temp) > 0.0005f || abs(tint) > 0.0005f) {
+            float yBefore = lumaOf(lin, bt2020);
+            float3 wb = float3(1.0f + 0.14f * temp, 1.0f - 0.12f * tint, 1.0f - 0.14f * temp);
+            lin *= wb;
+            float yAfter = lumaOf(lin, bt2020);
+            lin *= (yAfter > 1e-5f) ? (yBefore / yAfter) : 1.0f;
+        }
+        float sat = u.c.x * (u.d.w > 0.5f ? 1.15f : 1.0f);
+        float vib = u.c.y + (u.d.w > 0.5f ? 0.15f : 0.0f);
+        float y = lumaOf(lin, bt2020);
+        float cMax = max(lin.r, max(lin.g, lin.b));
+        float cMin = min(lin.r, min(lin.g, lin.b));
+        float chroma = (cMax > 1e-5f) ? (cMax - cMin) / cMax : 0.0f;
+        float vibFactor = 1.0f + vib * (1.0f - chroma);
+        lin = y + (lin - y) * max(sat * vibFactor, 0.0f);
+        rgb = srgbOETF(lin);
+
+        // ---- Display-referred tone controls ----
+        float l = clamp(lumaOf(rgb, bt2020), 0.0f, 1.0f);
+        float shadowW = 1.0f - smoothstep(0.0f, 0.55f, l);
+        float highW = smoothstep(0.45f, 1.0f, l);
+        rgb += float3(u.d.x * 0.22f * shadowW + u.d.y * 0.22f * highW);
+        rgb = (rgb - 0.5f) * u.b.z + 0.5f;
+        rgb += float3(u.b.y * 0.35f);
+        float g = max(u.b.w, 0.1f);
+        rgb = sign(rgb) * powr(abs(rgb), float3(1.0f / g));
+
+        return float4(fromDisplay(rgb, mode), 1.0f);
+    }
+    """#
 }
