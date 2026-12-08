@@ -9,7 +9,7 @@ struct SessionInspector: View {
     @State private var advancedExpanded = false
 
     private var availableSources: [InputSource] {
-        BuildFeatures.developerUI ? InputSource.allCases : [.captureCard, .window]
+        BuildFeatures.developerUI ? InputSource.allCases : [.captureCard]
     }
 
     private var availableInterpolationModes: [InterpolationStrategy] {
@@ -25,11 +25,13 @@ struct SessionInspector: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    StudioSegmentedControl(
-                        selection: $model.draft.source,
-                        options: availableSources.map { ($0, shortSourceTitle($0)) }
-                    )
-                    .disabled(model.choosingWindow)
+                    if availableSources.count > 1 {
+                        StudioSegmentedControl(
+                            selection: $model.draft.source,
+                            options: availableSources.map { ($0, shortSourceTitle($0)) }
+                        )
+                        .disabled(model.choosingWindow)
+                    }
 
                     signalCard
                     EnhanceCard()
@@ -37,7 +39,6 @@ struct SessionInspector: View {
                     if model.draft.source == .captureCard {
                         audioCard
                     }
-                    advancedCard
                 }
                 .padding(14)
             }
@@ -268,29 +269,16 @@ struct SessionInspector: View {
 
     private var motionCard: some View {
         InspectorCard(title: language.text("流畅度与画质", "Motion & Clarity"), icon: "sparkles") {
-            InspectorField(language.text("补帧模式", "Frame Generation")) {
-                StudioSegmentedControl(
-                    selection: $model.draft.interpolation,
-                    options: availableInterpolationModes.map { ($0, shortInterpolationTitle($0)) }
-                )
+            InspectorField("Генерация кадров (×2)") {
+                StudioMenuButton(
+                    title: model.lumoraFrameGeneration.title,
+                    options: LumoraFrameGeneration.allCases.map { mode in
+                        StudioMenuOption(mode.title, isSelected: model.lumoraFrameGeneration == mode) {
+                            model.lumoraFrameGeneration = mode
+                        }
+                    })
             }
-
-            if model.draft.interpolation == .double && model.draft.backend == .automatic {
-                InspectorField(language.text("补帧档位", "Quality Preset")) {
-                    StudioSegmentedControl(
-                        selection: $model.draft.hybridQuality,
-                        options: [
-                            (.hd1080, language.text("高清 · 1080p", "High · 1080p")),
-                            (.fast720, language.text("极速 · 720p", "Fast · 720p")),
-                        ]
-                    )
-                }
-                .help(
-                    language.text(
-                        "高清档细节更锐利（⌘1）；极速档延迟更低（⌘2），随时实时切换不断流。",
-                        "High maximizes motion detail (⌘1). Fast lowers latency (⌘2). Applies live."
-                    ))
-            }
+            .help("Чистая — без «размазывания», лучший выбор для 30→60. Быстрая — меньше задержка. Макс. качество — полное разрешение, задержка выше.")
 
             if model.draft.interpolation != .off && model.draft.source != .window {
                 InspectorField(language.text("响应与功耗", "Responsiveness")) {
@@ -324,14 +312,6 @@ struct SessionInspector: View {
                         }
                     })
             }
-            if upscaleChoice >= 2 {
-                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                    Text(NeuralModelStore.shared.statusText(for: EnhanceModel.shared.params.upscaler))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
             if !targets.isEmpty {
                 if model.draft.upscaling != .off {
                     InspectorField(language.text("输出目标", "Target Size")) {
@@ -352,25 +332,14 @@ struct SessionInspector: View {
         }
     }
 
-    private static let upscaleChoiceTitles = [
-        "Выкл", "MetalFX", "Нейросеть FSRCNNX 8 (быстрая)", "Нейросеть FSRCNNX 16 (качество, тяжёлая)",
-    ]
+    private static let upscaleChoiceTitles = ["Выкл", "MetalFX"]
 
-    /// 0 = off, 1 = MetalFX, 2 = FSRCNNX 8, 3 = FSRCNNX 16 (one menu for both upscaler families).
     private var upscaleChoice: Int {
-        let enhance = EnhanceModel.shared.params
-        if enhance.enabled, enhance.upscaler != .system {
-            return enhance.upscaler == .fsrcnnx8 ? 2 : 3
-        }
-        return model.draft.upscaling == .metalFXSpatial ? 1 : 0
+        model.draft.upscaling == .metalFXSpatial ? 1 : 0
     }
 
     private func setUpscaleChoice(_ choice: Int) {
         model.draft.upscaling = choice == 1 ? .metalFXSpatial : .off
-        var params = EnhanceModel.shared.params
-        params.upscaler = choice == 2 ? .fsrcnnx8 : (choice == 3 ? .fsrcnnx16 : .system)
-        if choice >= 2 { params.enabled = true }
-        EnhanceModel.shared.params = params
     }
 
     private func shortInterpolationTitle(_ mode: InterpolationStrategy) -> String {
@@ -1108,9 +1077,6 @@ private struct EnhanceCard: View {
                 EnhanceSlider(
                     title: "Сглаживание краёв", value: $enhance.params.antiAlias, range: 0...1, neutral: 0,
                     format: { "\(Int(($0 * 100).rounded()))%" })
-                EnhanceSlider(
-                    title: "Дебандинг (убрать полосы на небе)", value: $enhance.params.deband, range: 0...1,
-                    neutral: 0, format: { "\(Int(($0 * 100).rounded()))%" })
 
                 EnhanceSlider(
                     title: "Расширение яркости (HDR на XDR-экране)", value: $enhance.params.hdrBoost, range: 0...1,
