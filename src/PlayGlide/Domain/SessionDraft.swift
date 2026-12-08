@@ -631,22 +631,23 @@ enum ProcessingBackend: String, CaseIterable, Identifiable, Sendable, Codable {
 }
 
 enum HybridQuality: String, CaseIterable, Identifiable, Sendable, Codable {
-    case fast720, hd1080, mid900, mid810
+    case fast720, hd1080, mid1008, mid864
     var id: Self { self }
     var title: AppText {
         switch self {
         case .fast720: AppText("极速低延迟（720p 引擎）", "Low Latency (720p Engine)")
         case .hd1080: AppText("高清细节（1080p 引擎）", "High Detail (1080p Engine)")
-        case .mid900: AppText("均衡（900p 引擎）", "Balanced (900p Engine)")
-        case .mid810: AppText("均衡（810p 引擎）", "Balanced (810p Engine)")
+        case .mid1008: AppText("均衡（1008p 引擎）", "Balanced (1008p Engine)")
+        case .mid864: AppText("均衡（864p 引擎）", "Balanced (864p Engine)")
         }
     }
     var maxLowHeight: Int? {
         switch self {
         case .fast720: 720
         case .hd1080: nil
-        case .mid900: 900
-        case .mid810: 810
+        // Exact 16:9 and 16-pixel aligned (1792×1008, 1536×864): VideoToolbox rejects 900p/810p.
+        case .mid1008: 1008
+        case .mid864: 864
         }
     }
 }
