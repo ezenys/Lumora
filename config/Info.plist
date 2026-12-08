@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>PlayGlide</string>
+	<string>Lumora</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
+	<string>Lumora</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -25,12 +25,12 @@
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>PlayGlide uses video from your selected capture card for local preview and frame interpolation.</string>
+	<string>Lumora uses video from your selected capture card for local preview and frame interpolation.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>PlayGlide uses audio from your selected capture card for local playback and video sync.</string>
+	<string>Lumora uses audio from your selected capture card for local playback and video sync.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>PlayGlide captures your selected application window for local preview and frame interpolation.</string>
+	<string>Lumora captures your selected application window for local preview and frame interpolation.</string>
 </dict>
 </plist>
