@@ -43,7 +43,7 @@ struct PlayGlideApp: App {
 
     var body: some Scene {
         let interfaceLanguage = language.resolved
-        Window("PlayGlide", id: "workspace") {
+        Window("Lumora", id: "workspace") {
             WorkspaceView(
                 model: workspace, language: interfaceLanguage, languageSelection: $language,
                 usesLightAppearance: $usesLightAppearance
