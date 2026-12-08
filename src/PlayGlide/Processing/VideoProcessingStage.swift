@@ -413,6 +413,9 @@ actor FrameProcessor: VideoProcessingStage {
     private var readOnlyOutputPool: PixelBufferPool?
     private let converter = PixelConverter()
     private var consecutiveTransientVTErrors = 0
+    /// Lumora: engine sizes VT rejected at runtime; they are skipped so the proven 720p engine takes over.
+    private var rejectedLowSizes: Set<VideoSize> = []
+    private var lumoraLowFallbackNote: String?
     private var previous: (converted: VideoFrame?, original: VideoFrame)?
     private var submittedPair = false
     private var inFlight: Task<Void, Error>?
@@ -473,6 +476,17 @@ actor FrameProcessor: VideoProcessingStage {
     }
 
     private func configure(size: VideoSize) throws {
+        do {
+            try configureBody(size: size)
+        } catch {
+            plan = nil
+            hybrid = nil
+            processor = nil
+            throw error
+        }
+    }
+
+    private func configureBody(size: VideoSize) throws {
         presentation = LivePresentationController()
         processor?.endSession()
         processor = nil
@@ -517,9 +531,11 @@ actor FrameProcessor: VideoProcessingStage {
             let preferredLow = HybridInterpolator.preferredVTLowSize(for: size, baseLow: baseLow)
             var candidates = preferredLow == baseLow ? [baseLow] : [preferredLow, baseLow]
             // Lumora: if a custom engine size is rejected, fall back to the proven 720p engine.
-            if let safeLow = HybridInterpolator.lowSize(for: size, maxHeight: 720), !candidates.contains(safeLow) {
+            let safeLow = HybridInterpolator.lowSize(for: size, maxHeight: 720)
+            if let safeLow, !candidates.contains(safeLow) {
                 candidates.append(safeLow)
             }
+            candidates = candidates.filter { !rejectedLowSizes.contains($0) || $0 == safeLow }
             let enablesME =
                 settings.source == .window ? false : HybridInterpolator.DetailMode.configured.usesMotion
             var lastError: (any Error)?
@@ -529,18 +545,25 @@ actor FrameProcessor: VideoProcessingStage {
                         size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME)
                     hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                     self.hybrid = hybrid
+                    let note = lumoraLowFallbackNote.map { " — \($0)" } ?? ""
                     mailbox.mutate(generation) {
                         $0.backend = AppText(
-                            "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×",
-                            "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×")
+                            "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×\(note)",
+                            "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×\(note)")
                     }
                     return
                 } catch {
                     lastError = error
+                    if low != safeLow {
+                        rejectedLowSizes.insert(low)
+                        lumoraLowFallbackNote = "\(low) rejected: \(error.localizedDescription)"
+                    }
                 }
             }
             // Gracefully fall back if an exotic aspect ratio is rejected by VT.
-            if let lastError, !windowHybrid2x && !lowLatencyHybrid2x { throw lastError }
+            if let lastError, !windowHybrid2x && !lowLatencyHybrid2x && plan.backend != .opticalFlow {
+                throw lastError
+            }
         }
         if plan.backend == .opticalFlow && plan.multiplier == 2 {
             try configureOpticalFlow(size: size)
@@ -800,8 +823,16 @@ actor FrameProcessor: VideoProcessingStage {
                     try configureOpticalFlow(size: frame.size)
                     self.hybrid = nil
                 } catch {
-                    guard !(error is CancellationError), consecutiveTransientVTErrors < 2 else { throw error }
-                    consecutiveTransientVTErrors += 1
+                    guard !(error is CancellationError) else { throw error }
+                    let safeLow = HybridInterpolator.lowSize(for: hybrid.input, maxHeight: 720)
+                    if hybrid.low != safeLow, !rejectedLowSizes.contains(hybrid.low) {
+                        // Lumora: a custom engine size failed at runtime; drop to the 720p engine.
+                        rejectedLowSizes.insert(hybrid.low)
+                        lumoraLowFallbackNote = "\(hybrid.low) failed: \(error.localizedDescription)"
+                    } else {
+                        guard consecutiveTransientVTErrors < 2 else { throw error }
+                        consecutiveTransientVTErrors += 1
+                    }
                     self.plan = nil
                     self.hybrid = nil
                     self.processor = nil
