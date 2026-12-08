@@ -20,7 +20,7 @@ final class HybridInterpolator {
         case detailOnly = "detail-only"
 
         static let configured =
-            Self(rawValue: ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_DETAIL"] ?? "") ?? .detail
+            Self(rawValue: ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_DETAIL"] ?? "") ?? .cas
         private static let configuredSharpen: Float? = {
             guard let raw = Float(ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHARPEN"] ?? ""),
                 raw.isFinite
