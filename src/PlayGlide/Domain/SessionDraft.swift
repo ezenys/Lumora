@@ -631,18 +631,22 @@ enum ProcessingBackend: String, CaseIterable, Identifiable, Sendable, Codable {
 }
 
 enum HybridQuality: String, CaseIterable, Identifiable, Sendable, Codable {
-    case fast720, hd1080
+    case fast720, hd1080, mid900, mid810
     var id: Self { self }
     var title: AppText {
         switch self {
         case .fast720: AppText("极速低延迟（720p 引擎）", "Low Latency (720p Engine)")
         case .hd1080: AppText("高清细节（1080p 引擎）", "High Detail (1080p Engine)")
+        case .mid900: AppText("均衡（900p 引擎）", "Balanced (900p Engine)")
+        case .mid810: AppText("均衡（810p 引擎）", "Balanced (810p Engine)")
         }
     }
     var maxLowHeight: Int? {
         switch self {
         case .fast720: 720
         case .hd1080: nil
+        case .mid900: 900
+        case .mid810: 810
         }
     }
 }
