@@ -1441,14 +1441,14 @@ enum LumoraUpdateInstaller {
 
 /// Lumora: one user-facing choice that maps onto PlayGlide's interpolation settings.
 enum LumoraFrameGeneration: Int, CaseIterable, Identifiable, Sendable {
-    case off, clean, balanced900, balanced810, fast, quality
+    case off, clean, balanced1008, balanced864, fast, quality
     var id: Self { self }
     var title: String {
         switch self {
         case .off: return "Выкл"
         case .clean: return "Нейросеть Apple · чистая (1080p)"
-        case .balanced900: return "Нейросеть Apple · сбалансированная (900p)"
-        case .balanced810: return "Нейросеть Apple · сбалансированная (810p)"
+        case .balanced1008: return "Нейросеть Apple · сбалансированная (1008p)"
+        case .balanced864: return "Нейросеть Apple · сбалансированная (864p)"
         case .fast: return "Нейросеть Apple · быстрая (720p)"
         case .quality: return "Нейросеть Apple · макс. качество (выше задержка)"
         }
@@ -1457,8 +1457,8 @@ enum LumoraFrameGeneration: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .off: return "Выкл"
         case .clean: return "1080p"
-        case .balanced900: return "900p"
-        case .balanced810: return "810p"
+        case .balanced1008: return "1008p"
+        case .balanced864: return "864p"
         case .fast: return "720p"
         case .quality: return "Качество"
         }
@@ -1466,8 +1466,8 @@ enum LumoraFrameGeneration: Int, CaseIterable, Identifiable, Sendable {
     var hybridQuality: HybridQuality? {
         switch self {
         case .clean: return .hd1080
-        case .balanced900: return .mid900
-        case .balanced810: return .mid810
+        case .balanced1008: return .mid1008
+        case .balanced864: return .mid864
         case .fast: return .fast720
         case .off, .quality: return nil
         }
@@ -1481,8 +1481,8 @@ extension WorkspaceModel {
             if draft.backend == .frameRateConversion { return .quality }
             switch draft.hybridQuality {
             case .fast720: return .fast
-            case .mid900: return .balanced900
-            case .mid810: return .balanced810
+            case .mid1008: return .balanced1008
+            case .mid864: return .balanced864
             case .hd1080: return .clean
             }
         }
@@ -1491,7 +1491,7 @@ extension WorkspaceModel {
             switch newValue {
             case .off:
                 next.interpolation = .off
-            case .clean, .balanced900, .balanced810, .fast:
+            case .clean, .balanced1008, .balanced864, .fast:
                 next.interpolation = .double
                 next.backend = .automatic
                 next.hybridQuality = newValue.hybridQuality ?? .hd1080
