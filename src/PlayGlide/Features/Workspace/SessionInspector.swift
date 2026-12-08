@@ -688,7 +688,7 @@ struct SessionInspector: View {
 
     private var versionFooterRow: some View {
         HStack(spacing: 6) {
-            Text("PlayGlide \(model.appVersion.displayLabel)")
+            Text("Lumora \(model.appVersion.displayLabel)")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
             Spacer()
@@ -1032,7 +1032,7 @@ private struct EnhanceCard: View {
     private var superSamplingLevel: Int {
         let s = enhance.params.sharpen
         let a = enhance.params.antiAlias
-        let presets: [(Double, Double)] = [(0, 0), (0.25, 0.35), (0.45, 0.55), (0.65, 0.75), (0.9, 1.0)]
+        let presets = EnhanceParams.superSamplingPresets
         return presets.firstIndex { abs($0.0 - s) < 0.001 && abs($0.1 - a) < 0.001 } ?? -1
     }
 
