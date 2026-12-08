@@ -138,7 +138,7 @@ enum UpdateCheckStatus: Sendable, Equatable {
 }
 
 struct ReleaseUpdateChecker: Sendable {
-    static let repositoryPath = "eliosxie/PlayGlide"
+    static let repositoryPath = "denisilico-sys/PlayGlide-Plus"
     static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(repositoryPath)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repositoryPath)/releases/latest")!
     static let automaticCheckInterval: TimeInterval = 24 * 60 * 60
@@ -163,8 +163,8 @@ struct ReleaseUpdateChecker: Sendable {
         }
     }
 
-    static let isDisabledByEnvironment =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DISABLE_UPDATE_CHECK"] == "1"
+    // Lumora is a private build: never offer upstream PlayGlide releases as updates.
+    static let isDisabledByEnvironment = true
 
     static func shouldRunAutomaticCheck(lastCheckedAt: Date?, now: Date = Date()) -> Bool {
         guard !isDisabledByEnvironment else { return false }
