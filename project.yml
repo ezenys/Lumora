@@ -50,7 +50,7 @@ targets:
     info:
       path: config/Info.plist
       properties:
-        CFBundleDisplayName: PlayGlide
+        CFBundleDisplayName: Lumora
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.entertainment
@@ -80,7 +80,7 @@ targets:
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        PRODUCT_BUNDLE_IDENTIFIER: com.eliosxie.PlayGlide
+        PRODUCT_BUNDLE_IDENTIFIER: com.denisilico.Lumora
         CODE_SIGN_STYLE: Automatic
         ENABLE_HARDENED_RUNTIME: YES
         GENERATE_INFOPLIST_FILE: NO
