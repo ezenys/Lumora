@@ -1,3 +1,3 @@
-"NSCameraUsageDescription" = "PlayGlide 读取所选采集卡的视频，用于本地预览和补帧。";
-"NSMicrophoneUsageDescription" = "PlayGlide 读取所选采集卡的音频，用于本地播放和音画同步。";
-"NSScreenCaptureUsageDescription" = "PlayGlide 采集你选择的应用窗口画面，用于本地预览和补帧。";
+"NSCameraUsageDescription" = "Lumora 读取所选采集卡的视频，用于本地预览和补帧。";
+"NSMicrophoneUsageDescription" = "Lumora 读取所选采集卡的音频，用于本地播放和音画同步。";
+"NSScreenCaptureUsageDescription" = "Lumora 采集你选择的应用窗口画面，用于本地预览和补帧。";
