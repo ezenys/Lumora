@@ -463,7 +463,7 @@ actor WindowCaptureSource: VideoCaptureSource {
         configuration.ignoreShadowsSingleWindow = true
         configuration.capturesAudio = false
         configuration.captureMicrophone = false
-        configuration.streamName = "PlayGlide"
+        configuration.streamName = "Lumora"
         return configuration
     }
 
