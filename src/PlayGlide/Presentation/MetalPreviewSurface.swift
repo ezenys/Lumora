@@ -2942,6 +2942,7 @@ enum NeuralShaderConverter {
         let chunks = glsl.components(separatedBy: "//!HOOK").dropFirst()
         guard !chunks.isEmpty else { throw NeuralError(description: "в файле модели нет проходов") }
         let floatRegex = try NSRegularExpression(pattern: "(?<![\\w.])(\\d+\\.\\d+)(?![\\w.])")
+        let returnRegex = try NSRegularExpression(pattern: "return\\s+([^;]+);")
         let typeRenames: [(NSRegularExpression, String)] = [
             (try NSRegularExpression(pattern: "\\bivec2\\b"), "int2"),
             (try NSRegularExpression(pattern: "\\bvec4\\b"), "float4"),
@@ -3002,7 +3003,9 @@ enum NeuralShaderConverter {
                     in: body, range: NSRange(body.startIndex..., in: body), withTemplate: replacement)
             }
             body = body.replacingOccurrences(of: "_texOff(0)", with: "_texOff(float2(0.0f))")
-                .replacingOccurrences(of: "return res;", with: "OUTPUT.write(half4(res), gid);\nreturn;")
+            body = returnRegex.stringByReplacingMatches(
+                in: body, range: NSRange(body.startIndex..., in: body),
+                withTemplate: "{ OUTPUT.write(half4($1), gid); return; }")
             var header = "\nkernel void \(function)(\n"
             for (slot, name) in binds.enumerated() {
                 header += "    texture2d<half, access::read> \(name) [[texture(\(slot))]],\n"
