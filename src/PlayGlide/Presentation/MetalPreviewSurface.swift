@@ -1425,6 +1425,10 @@ enum PreviewContainerPolicy {
         referencePQ: Bool,
         unifiedEnabled: Bool = unifiedEDRContainerEnabled
     ) -> PreviewLayerContainerState {
+        if !hdr10Input, EnhanceStore.current.wantsSDRBoost {
+            return PreviewLayerContainerState(
+                pqActive: false, linearEDR: true, referencePQ: referencePQ, sdrBoost: true)
+        }
         let wantsEDR = prefersPQContainer(
             hdr10Input: hdr10Input, displayEDRHeadroom: displayEDRHeadroom, unifiedEnabled: unifiedEnabled)
         guard wantsEDR else {
@@ -1732,10 +1736,13 @@ struct PreviewLayerContainerState: Sendable, Equatable {
     var pqActive = false
     var linearEDR = false
     var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
+    /// Lumora: SDR source expanded into an extended-range linear drawable (no HDR10 metadata).
+    var sdrBoost = false
 
     static func needsLayerUpdate(from current: Self, to target: Self) -> Bool {
         current.pqActive != target.pqActive
             || current.linearEDR != target.linearEDR
+            || current.sdrBoost != target.sdrBoost
             || (target.pqActive && current.referencePQ != target.referencePQ)
     }
 }
@@ -1785,7 +1792,13 @@ final class PreviewLayerContainerController: Sendable {
             layer.preferredDynamicRange = wantsEDR ? .high : .standard
             layer.contentsHeadroom = wantsEDR ? (desired.referencePQ ? 10.0 : 5.0) : 0
         }
-        if desired.linearEDR {
+        if desired.sdrBoost {
+            if #available(macOS 26.0, *) {
+                layer.contentsHeadroom = 5.0
+            }
+            layer.colorspace = EnhanceStore.current.resolvedExtendedLinearColorSpace
+            layer.edrMetadata = nil
+        } else if desired.linearEDR {
             layer.colorspace = PixelConverter.extendedLinearITUR2020
             layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ)
         } else if desired.pqActive {
@@ -1896,10 +1909,15 @@ final class MetalPreviewView: NSView {
             self, selector: #selector(enhanceColorSpaceChanged(_:)), name: EnhanceStore.colorSpaceChanged, object: nil)
     }
     @objc private func enhanceColorSpaceChanged(_ note: Notification) {
-        guard let metalLayer = layer as? CAMetalLayer, !metalLayer.wantsExtendedDynamicRangeContent else { return }
+        guard let metalLayer = layer as? CAMetalLayer else { return }
+        let boosted = metalLayer.wantsExtendedDynamicRangeContent && metalLayer.edrMetadata == nil
+            && metalLayer.pixelFormat == .rgba16Float
+        guard boosted || !metalLayer.wantsExtendedDynamicRangeContent else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.colorspace = EnhanceStore.current.resolvedColorSpace
+        metalLayer.colorspace =
+            boosted
+            ? EnhanceStore.current.resolvedExtendedLinearColorSpace : EnhanceStore.current.resolvedColorSpace
         CATransaction.commit()
     }
     required init?(coder: NSCoder) { nil }
@@ -2657,16 +2675,22 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             imageRenderer.hdr10ReferencePQOverride = drawableContainer.referencePQ
             let fallbacksBefore = imageRenderer.deferredHybridFallbacks
             let enhanceParams = EnhanceStore.current
+            let sdrBoostActive = drawableContainer.sdrBoost && effectiveLinearEDR && !wantsHDR10
+            let neuralSize = enhancePass?.neuralSourceSize(for: frame, params: enhanceParams)
+            let needsEnhance = sdrBoostActive || neuralSize != nil || !enhanceParams.isPassIdentity
             let enhanceTarget: (any MTLTexture)? =
-                enhanceParams.isPassIdentity ? nil : enhancePass?.intermediateTexture(matching: texture)
+                needsEnhance ? enhancePass?.intermediateTexture(matching: texture, size: neuralSize) : nil
+            let rendersSDRIntoTarget = enhanceTarget != nil && sdrBoostActive
             let reused = try imageRenderer.encode(
-                frame, compare: compare, pqOutput: effectivePQ, linearEDROutput: effectiveLinearEDR,
+                frame, compare: compare, pqOutput: rendersSDRIntoTarget ? false : effectivePQ,
+                linearEDROutput: rendersSDRIntoTarget ? false : effectiveLinearEDR,
                 to: enhanceTarget ?? texture, command: command)
             if let enhanceTarget, let enhancePass {
-                let containerMode = effectiveLinearEDR ? 2 : (effectivePQ ? 1 : 0)
+                let containerMode = rendersSDRIntoTarget ? 3 : (effectiveLinearEDR ? 2 : (effectivePQ ? 1 : 0))
                 enhancePass.encode(
                     source: enhanceTarget, destination: texture, containerMode: containerMode,
-                    params: enhanceParams, command: command)
+                    params: enhanceParams, neural: neuralSize != nil, headroom: Float(displayEDRHeadroom),
+                    command: command)
             }
             let fallbackDelta = imageRenderer.deferredHybridFallbacks - fallbacksBefore
             if fallbackDelta > 0 {
@@ -2763,6 +2787,22 @@ enum EnhanceColorSpace: Int, Codable, Sendable, CaseIterable {
     case vivid = 3
 }
 
+enum EnhanceUpscaler: Int, Codable, Sendable, CaseIterable {
+    case system = 0
+    case fsrcnnx8 = 1
+    case fsrcnnx16 = 2
+
+    var downloadURL: URL? {
+        switch self {
+        case .system: return nil
+        case .fsrcnnx8:
+            return URL(string: "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_8-0-4-1.glsl")
+        case .fsrcnnx16:
+            return URL(string: "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_16-0-4-1.glsl")
+        }
+    }
+}
+
 struct EnhanceParams: Codable, Sendable, Equatable {
     var sharpen: Double = 0.5
     var antiAlias: Double = 0.2
@@ -2779,6 +2819,9 @@ struct EnhanceParams: Codable, Sendable, Equatable {
     var levels: EnhanceLevels = .auto
     var colorSpace: EnhanceColorSpace = .displayP3
     var enabled: Bool = true
+    var upscaler: EnhanceUpscaler = .system
+    var deband: Double = 0.4
+    var hdrBoost: Double = 0
 
     /// Super Sampling presets (sharpen, antiAlias): Off, Low, Medium, High, Ultra.
     /// Sharpen 0.5 equals the strongest setting of the first build; 1.0 is twice as strong.
@@ -2790,8 +2833,11 @@ struct EnhanceParams: Codable, Sendable, Equatable {
             || (sharpen < 0.001 && antiAlias < 0.001 && abs(exposure) < 0.001 && abs(brightness) < 0.001
                 && abs(contrast - 1) < 0.001 && abs(gamma - 1) < 0.001 && abs(saturation - 1) < 0.001
                 && abs(vibrance) < 0.001 && abs(temperature) < 0.001 && abs(tint) < 0.001
-                && abs(shadows) < 0.001 && abs(highlights) < 0.001 && levels == .auto && colorSpace != .vivid)
+                && abs(shadows) < 0.001 && abs(highlights) < 0.001 && levels == .auto && colorSpace != .vivid
+                && deband < 0.001)
     }
+
+    var wantsSDRBoost: Bool { enabled && hdrBoost > 0.001 }
 
     var resolvedColorSpace: CGColorSpace {
         guard enabled else { return CGColorSpace(name: CGColorSpace.sRGB)! }
@@ -2801,10 +2847,18 @@ struct EnhanceParams: Codable, Sendable, Equatable {
         case .adobeRGB: return CGColorSpace(name: CGColorSpace.adobeRGB1998)!
         }
     }
+
+    /// Extended-range linear variant used by the SDR -> HDR brightness expansion (1.0 = SDR white).
+    var resolvedExtendedLinearColorSpace: CGColorSpace {
+        switch colorSpace {
+        case .standard: return CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+        case .displayP3, .vivid, .adobeRGB: return CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+        }
+    }
 }
 
 enum EnhanceStore {
-    static let defaultsKey = "Lumora.enhance.v2"
+    static let defaultsKey = "Lumora.enhance.v3"
     static let colorSpaceChanged = Notification.Name("PlayGlidePlusEnhanceColorSpaceChanged")
     private static let state = Mutex<EnhanceParams>(loadFromDefaults())
 
@@ -2842,11 +2896,17 @@ final class EnhanceModel {
             if newValue.colorSpace != old.colorSpace || newValue.enabled != old.enabled {
                 NotificationCenter.default.post(name: EnhanceStore.colorSpaceChanged, object: nil)
             }
+            if newValue.enabled, newValue.upscaler != .system {
+                NeuralModelStore.shared.request(newValue.upscaler)
+            }
         }
     }
 
     private init() {
         storage = EnhanceStore.current
+        if storage.enabled, storage.upscaler != .system {
+            NeuralModelStore.shared.request(storage.upscaler)
+        }
     }
 
     func reset() {
@@ -2861,52 +2921,398 @@ final class EnhanceModel {
     }
 }
 
+// MARK: - Neural upscaling (FSRCNNX mpv user shaders, converted to Metal at runtime)
+
+struct NeuralError: Error, CustomStringConvertible {
+    let description: String
+}
+
+struct NeuralPassSpec: Sendable {
+    let function: String
+    let binds: [String]
+    let save: String
+    let isAggregation: Bool
+}
+
+/// Converts igv's FSRCNNX mpv GLSL hook shaders into Metal compute kernels.
+enum NeuralShaderConverter {
+    static func convert(_ glsl: String) throws -> (source: String, passes: [NeuralPassSpec]) {
+        var specs: [NeuralPassSpec] = []
+        var kernels = ""
+        let chunks = glsl.components(separatedBy: "//!HOOK").dropFirst()
+        guard !chunks.isEmpty else { throw NeuralError(description: "в файле модели нет проходов") }
+        let floatRegex = try NSRegularExpression(pattern: "(?<![\\w.])(\\d+\\.\\d+)(?![\\w.])")
+        let typeRenames: [(NSRegularExpression, String)] = [
+            (try NSRegularExpression(pattern: "\\bivec2\\b"), "int2"),
+            (try NSRegularExpression(pattern: "\\bvec4\\b"), "float4"),
+            (try NSRegularExpression(pattern: "\\bvec2\\b"), "float2"),
+            (try NSRegularExpression(pattern: "\\bmat4\\b"), "float4x4"),
+        ]
+        for (index, chunk) in chunks.enumerated() {
+            var binds: [String] = []
+            var save = ""
+            var aggregation = false
+            var bodyLines: [String] = []
+            var inBody = false
+            for line in chunk.components(separatedBy: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if inBody {
+                    bodyLines.append(line)
+                } else if trimmed.hasPrefix("//!BIND ") {
+                    binds.append(String(trimmed.dropFirst(8)).trimmingCharacters(in: .whitespaces))
+                } else if trimmed.hasPrefix("//!SAVE ") {
+                    save = String(trimmed.dropFirst(8)).trimmingCharacters(in: .whitespaces)
+                } else if trimmed.hasPrefix("//!WIDTH") {
+                    aggregation = true
+                } else if trimmed.hasPrefix("vec4 hook()") {
+                    inBody = true
+                }
+            }
+            guard inBody, let firstBind = binds.first else {
+                throw NeuralError(description: "не удалось разобрать проход \(index)")
+            }
+            let function = "nn_pass_\(index)"
+            if aggregation {
+                kernels += """
+
+                    kernel void \(function)(
+                        texture2d<half, access::read> \(firstBind) [[texture(0)]],
+                        texture2d<half, access::write> OUTPUT [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]])
+                    {
+                        if (gid.x >= OUTPUT.get_width() || gid.y >= OUTPUT.get_height()) return;
+                        uint2 s = min(gid / 2u, uint2(\(firstBind).get_width() - 1u, \(firstBind).get_height() - 1u));
+                        uint2 idx = gid % 2u;
+                        half4 r = \(firstBind).read(s);
+                        half v = r[idx.x * 2u + idx.y];
+                        OUTPUT.write(half4(v, v, v, 1.0h), gid);
+                    }
+
+                    """
+                specs.append(NeuralPassSpec(function: function, binds: [firstBind], save: "", isAggregation: true))
+                continue
+            }
+            guard !save.isEmpty else { throw NeuralError(description: "проход \(index) без SAVE") }
+            var body = bodyLines.joined(separator: "\n")
+            body = floatRegex.stringByReplacingMatches(
+                in: body, range: NSRange(body.startIndex..., in: body), withTemplate: "$1f")
+            body = body.replacingOccurrences(of: "mat4x4(", with: "nn_m4(").replacingOccurrences(of: "mat4(", with: "nn_m4(")
+            for (pattern, replacement) in typeRenames {
+                body = pattern.stringByReplacingMatches(
+                    in: body, range: NSRange(body.startIndex..., in: body), withTemplate: replacement)
+            }
+            body = body.replacingOccurrences(of: "_texOff(0)", with: "_texOff(float2(0.0f))")
+                .replacingOccurrences(of: "return res;", with: "OUTPUT.write(half4(res), gid);\nreturn;")
+            var header = "\nkernel void \(function)(\n"
+            for (slot, name) in binds.enumerated() {
+                header += "    texture2d<half, access::read> \(name) [[texture(\(slot))]],\n"
+            }
+            header += "    texture2d<half, access::write> OUTPUT [[texture(\(binds.count))]],\n"
+            header += "    uint2 gid [[thread_position_in_grid]])\n{\n"
+            header += "    if (gid.x >= OUTPUT.get_width() || gid.y >= OUTPUT.get_height()) return;\n"
+            header += "    int2 nnMax = int2(int(OUTPUT.get_width()) - 1, int(OUTPUT.get_height()) - 1);\n"
+            var undefs = ""
+            for name in binds {
+                let read = "\(name).read(uint2(clamp(int2(gid) + int2(o), int2(0), nnMax)))"
+                if name == "LUMA" {
+                    header += "#define \(name)_texOff(o) float(\(read).x)\n"
+                } else {
+                    header += "#define \(name)_texOff(o) float4(\(read))\n"
+                }
+                undefs += "#undef \(name)_texOff\n"
+            }
+            kernels += header + body + "\n" + undefs + "}\n"
+            specs.append(NeuralPassSpec(function: function, binds: binds, save: save, isAggregation: false))
+        }
+        guard specs.last?.isAggregation == true else {
+            throw NeuralError(description: "в модели нет финального прохода")
+        }
+        let prelude = """
+            #include <metal_stdlib>
+            using namespace metal;
+            static inline float4x4 nn_m4(
+                float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7,
+                float a8, float a9, float a10, float a11, float a12, float a13, float a14, float a15) {
+                return float4x4(float4(a0, a1, a2, a3), float4(a4, a5, a6, a7),
+                                float4(a8, a9, a10, a11), float4(a12, a13, a14, a15));
+            }
+
+            """
+        return (prelude + kernels, specs)
+    }
+}
+
+/// Downloads (once), converts and compiles the selected neural upscaler off the render thread.
+final class NeuralModelStore: @unchecked Sendable {
+    static let shared = NeuralModelStore()
+
+    private enum LoadState {
+        case downloading
+        case compiling
+        case ready
+        case failed(String)
+    }
+
+    private let lock = NSLock()
+    private var states: [Int: LoadState] = [:]
+    private var libraries: [Int: any MTLLibrary] = [:]
+    private var specs: [Int: [NeuralPassSpec]] = [:]
+    private let device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
+
+    func statusText(for model: EnhanceUpscaler) -> String {
+        guard model != .system else { return "" }
+        lock.lock()
+        defer { lock.unlock() }
+        switch states[model.rawValue] {
+        case .none: return "Модель ещё не загружена"
+        case .downloading?: return "Скачиваю модель…"
+        case .compiling?: return "Готовлю модель для видеокарты…"
+        case .ready?: return "Нейросеть активна"
+        case .failed(let message)?: return "Ошибка: \(message)"
+        }
+    }
+
+    func compiled(_ model: EnhanceUpscaler) -> (library: any MTLLibrary, passes: [NeuralPassSpec])? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let library = libraries[model.rawValue], let passes = specs[model.rawValue] else { return nil }
+        return (library, passes)
+    }
+
+    func request(_ model: EnhanceUpscaler) {
+        guard let url = model.downloadURL else { return }
+        lock.lock()
+        let alreadyStarted = states[model.rawValue] != nil
+        if !alreadyStarted { states[model.rawValue] = .downloading }
+        lock.unlock()
+        guard !alreadyStarted else { return }
+        let cacheURL = Self.cacheURL(for: model)
+        if let cached = try? String(contentsOf: cacheURL, encoding: .utf8), cached.contains("//!HOOK") {
+            compile(model, cached)
+            return
+        }
+        let task = URLSession.shared.dataTask(with: url) { [self] data, _, error in
+            guard let data, let text = String(data: data, encoding: .utf8), text.contains("//!HOOK") else {
+                setState(model, .failed(error?.localizedDescription ?? "не удалось скачать модель"))
+                return
+            }
+            try? FileManager.default.createDirectory(
+                at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: cacheURL)
+            compile(model, text)
+        }
+        task.resume()
+    }
+
+    private static func cacheURL(for model: EnhanceUpscaler) -> URL {
+        let base =
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("Lumora", isDirectory: true)
+            .appendingPathComponent("fsrcnnx-\(model.rawValue).glsl")
+    }
+
+    private func setState(_ model: EnhanceUpscaler, _ state: LoadState) {
+        lock.lock()
+        states[model.rawValue] = state
+        lock.unlock()
+    }
+
+    private func compile(_ model: EnhanceUpscaler, _ text: String) {
+        setState(model, .compiling)
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            do {
+                let converted = try NeuralShaderConverter.convert(text)
+                guard let device else { throw NeuralError(description: "нет Metal-устройства") }
+                let library = try device.makeLibrary(source: converted.source, options: nil)
+                lock.lock()
+                libraries[model.rawValue] = library
+                specs[model.rawValue] = converted.passes
+                states[model.rawValue] = .ready
+                lock.unlock()
+            } catch {
+                print("Lumora: neural model failed: \(error)")
+                setState(model, .failed(String(describing: error).prefix(160).description))
+            }
+        }
+    }
+}
+
 private struct EnhanceUniforms {
     var a: SIMD4<Float>  // sharpen, antiAlias, containerMode, bt2020 luma
     var b: SIMD4<Float>  // exposure EV, brightness, contrast, gamma
     var c: SIMD4<Float>  // saturation, vibrance, temperature, tint
     var d: SIMD4<Float>  // shadows, highlights, levels, vivid
-    var e: SIMD4<Float>  // texel.x, texel.y, 0, 0
+    var e: SIMD4<Float>  // output texel in source uv (x, y), fit origin (x, y) in destination pixels
+    var f: SIMD4<Float>  // fit size (w, h), neural (0/1), deband
+    var g: SIMD4<Float>  // hdr boost, display EDR headroom, 0, 0
 }
 
-/// Full-screen post pass: FXAA-style edge anti-aliasing, contrast-adaptive sharpening and color grading,
-/// executed on the finished preview image right before presentation.
+/// Full-screen post pass: optional neural luma upscale, debanding, FXAA-style edge anti-aliasing,
+/// contrast-adaptive sharpening, color grading and SDR -> HDR brightness expansion, executed on the
+/// finished preview image right before presentation.
 final class EnhancePass {
     private let device: any MTLDevice
     private var library: (any MTLLibrary)?
     private var failed = false
     private var pipelines: [UInt: any MTLRenderPipelineState] = [:]
+    private var lumaPipeline: (any MTLComputePipelineState)?
     private var intermediate: (any MTLTexture)?
+    private var sourceIntermediate: (any MTLTexture)?
+
+    private var neuralModel: EnhanceUpscaler = .system
+    private var neuralPipelines: [String: any MTLComputePipelineState] = [:]
+    private var neuralPasses: [NeuralPassSpec] = []
+    private var neuralTextures: [String: any MTLTexture] = [:]
+    private var neuralSize = VideoSize(width: 0, height: 0)
+    private var neuralFailed: Set<Int> = []
 
     init(device: any MTLDevice) {
         self.device = device
     }
 
+    private func ensureLibrary() -> (any MTLLibrary)? {
+        if let library { return library }
+        guard !failed else { return nil }
+        do {
+            library = try device.makeLibrary(source: EnhancePass.shaderSource, options: nil)
+        } catch {
+            print("Lumora: enhance library failed: \(error)")
+            failed = true
+        }
+        return library
+    }
+
     /// Returns a scratch texture the regular renderer can draw into, or nil when the pass is unavailable.
-    func intermediateTexture(matching target: any MTLTexture) -> (any MTLTexture)? {
+    /// With `size` (neural mode) the scratch texture has the capture resolution instead of the drawable's.
+    func intermediateTexture(matching target: any MTLTexture, size: VideoSize? = nil) -> (any MTLTexture)? {
         guard !failed, pipeline(for: target.pixelFormat) != nil else { return nil }
-        if let existing = intermediate, existing.width == target.width, existing.height == target.height,
+        let width = size?.width ?? target.width
+        let height = size?.height ?? target.height
+        let cached = size == nil ? intermediate : sourceIntermediate
+        if let existing = cached, existing.width == width, existing.height == height,
             existing.pixelFormat == target.pixelFormat
         {
             return existing
         }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: target.pixelFormat, width: target.width, height: target.height, mipmapped: false)
+            pixelFormat: target.pixelFormat, width: width, height: height, mipmapped: false)
         descriptor.usage = [.renderTarget, .shaderRead, .shaderWrite]
         descriptor.storageMode = .private
-        intermediate = device.makeTexture(descriptor: descriptor)
-        return intermediate
+        let texture = device.makeTexture(descriptor: descriptor)
+        if size == nil { intermediate = texture } else { sourceIntermediate = texture }
+        return texture
+    }
+
+    /// Capture-resolution size to render at when the neural upscaler can run for this frame, else nil.
+    func neuralSourceSize(for frame: PresentationFrame, params: EnhanceParams) -> VideoSize? {
+        guard params.enabled, params.upscaler != .system, !frame.spatial,
+            !neuralFailed.contains(params.upscaler.rawValue)
+        else { return nil }
+        let size = frame.video.size
+        guard size.width >= 64, size.height >= 64, size.height <= 1600 else { return nil }
+        guard prepareNeural(params.upscaler) else { return nil }
+        return size
+    }
+
+    private func prepareNeural(_ model: EnhanceUpscaler) -> Bool {
+        if neuralModel == model, !neuralPipelines.isEmpty { return true }
+        NeuralModelStore.shared.request(model)
+        guard let compiled = NeuralModelStore.shared.compiled(model) else { return false }
+        do {
+            var built: [String: any MTLComputePipelineState] = [:]
+            for pass in compiled.passes {
+                guard let function = compiled.library.makeFunction(name: pass.function) else {
+                    throw NeuralError(description: "нет функции \(pass.function)")
+                }
+                built[pass.function] = try device.makeComputePipelineState(function: function)
+            }
+            if lumaPipeline == nil, let library = ensureLibrary(),
+                let function = library.makeFunction(name: "plusExtractLuma")
+            {
+                lumaPipeline = try device.makeComputePipelineState(function: function)
+            }
+            guard lumaPipeline != nil else { throw NeuralError(description: "нет luma-пайплайна") }
+            neuralPipelines = built
+            neuralPasses = compiled.passes
+            neuralModel = model
+            neuralTextures = [:]
+            neuralSize = VideoSize(width: 0, height: 0)
+            return true
+        } catch {
+            print("Lumora: neural pipelines failed: \(error)")
+            neuralFailed.insert(model.rawValue)
+            return false
+        }
+    }
+
+    private func neuralTexture(_ name: String, width: Int, height: Int, format: MTLPixelFormat) -> (any MTLTexture)? {
+        if let existing = neuralTextures[name] { return existing }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        let texture = device.makeTexture(descriptor: descriptor)
+        neuralTextures[name] = texture
+        return texture
+    }
+
+    /// Runs the FSRCNNX network on the capture-resolution image and returns a 2x luma texture.
+    private func encodeNeural(
+        source: any MTLTexture, containerMode: Int, bt2020: Bool, command: any MTLCommandBuffer
+    ) -> (any MTLTexture)? {
+        guard let lumaPipeline, !neuralPasses.isEmpty else { return nil }
+        let width = source.width
+        let height = source.height
+        if neuralSize.width != width || neuralSize.height != height {
+            neuralTextures = [:]
+            neuralSize = VideoSize(width: width, height: height)
+        }
+        guard let luma = neuralTexture("LUMA", width: width, height: height, format: .r16Float),
+            let output = neuralTexture("OUTPUT@2x", width: width * 2, height: height * 2, format: .r16Float),
+            let encoder = command.makeComputeCommandEncoder()
+        else { return nil }
+        let group = MTLSize(width: 16, height: 16, depth: 1)
+        var lumaParams = SIMD4<Float>(Float(containerMode), bt2020 ? 1 : 0, 0, 0)
+        encoder.setComputePipelineState(lumaPipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setTexture(luma, index: 1)
+        encoder.setBytes(&lumaParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: group)
+        for pass in neuralPasses {
+            guard let state = neuralPipelines[pass.function] else {
+                encoder.endEncoding()
+                return nil
+            }
+            encoder.setComputePipelineState(state)
+            for (slot, name) in pass.binds.enumerated() {
+                let texture: (any MTLTexture)? =
+                    name == "LUMA" ? luma : neuralTexture(name, width: width, height: height, format: .rgba16Float)
+                encoder.setTexture(texture, index: slot)
+            }
+            let target: (any MTLTexture)?
+            if pass.isAggregation {
+                target = output
+            } else {
+                target = neuralTexture(pass.save, width: width, height: height, format: .rgba16Float)
+            }
+            guard let target else {
+                encoder.endEncoding()
+                return nil
+            }
+            encoder.setTexture(target, index: pass.binds.count)
+            encoder.dispatchThreads(
+                MTLSize(width: target.width, height: target.height, depth: 1), threadsPerThreadgroup: group)
+        }
+        encoder.endEncoding()
+        return output
     }
 
     private func pipeline(for format: MTLPixelFormat) -> (any MTLRenderPipelineState)? {
         if let cached = pipelines[format.rawValue] { return cached }
-        guard !failed else { return nil }
+        guard let library = ensureLibrary() else { return nil }
         do {
-            if library == nil {
-                library = try device.makeLibrary(source: EnhancePass.shaderSource, options: nil)
-            }
-            guard let library,
-                let vertex = library.makeFunction(name: "plusEnhanceVertex"),
+            guard let vertex = library.makeFunction(name: "plusEnhanceVertex"),
                 let fragment = library.makeFunction(name: "plusEnhanceFragment")
             else {
                 failed = true
@@ -2920,34 +3326,54 @@ final class EnhancePass {
             pipelines[format.rawValue] = state
             return state
         } catch {
-            print("PlayGlidePlus: enhance pipeline failed: \(error)")
+            print("Lumora: enhance pipeline failed: \(error)")
             failed = true
             return nil
         }
     }
 
-    /// Encodes source -> destination. containerMode: 0 = SDR gamma-encoded, 1 = BT.2020 PQ, 2 = linear EDR.
+    /// Encodes source -> destination. containerMode: 0 = SDR gamma-encoded, 1 = BT.2020 PQ, 2 = linear EDR,
+    /// 3 = SDR source expanded into an extended-range linear (EDR) drawable.
     @discardableResult
     func encode(
         source: any MTLTexture, destination: any MTLTexture, containerMode: Int, params: EnhanceParams,
-        command: any MTLCommandBuffer
+        neural: Bool, headroom: Float, command: any MTLCommandBuffer
     ) -> Bool {
         guard let state = pipeline(for: destination.pixelFormat) else { return false }
+        let bt2020 = containerMode == 1 || containerMode == 2
+        let upscaledLuma = neural
+            ? encodeNeural(source: source, containerMode: containerMode, bt2020: bt2020, command: command) : nil
+        let destW = Float(destination.width)
+        let destH = Float(destination.height)
+        var fitX: Float = 0
+        var fitY: Float = 0
+        var fitW = destW
+        var fitH = destH
+        if source.width != destination.width || source.height != destination.height {
+            let scale = min(destW / Float(max(1, source.width)), destH / Float(max(1, source.height)))
+            fitW = (Float(source.width) * scale).rounded()
+            fitH = (Float(source.height) * scale).rounded()
+            fitX = ((destW - fitW) * 0.5).rounded(.down)
+            fitY = ((destH - fitH) * 0.5).rounded(.down)
+        }
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = destination
         descriptor.colorAttachments[0].loadAction = .dontCare
         descriptor.colorAttachments[0].storeAction = .store
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else { return false }
         var uniforms = EnhanceUniforms(
-            a: SIMD4(Float(params.sharpen), Float(params.antiAlias), Float(containerMode), containerMode == 0 ? 0 : 1),
+            a: SIMD4(Float(params.sharpen), Float(params.antiAlias), Float(containerMode), bt2020 ? 1 : 0),
             b: SIMD4(Float(params.exposure), Float(params.brightness), Float(params.contrast), Float(params.gamma)),
             c: SIMD4(Float(params.saturation), Float(params.vibrance), Float(params.temperature), Float(params.tint)),
             d: SIMD4(
                 Float(params.shadows), Float(params.highlights), Float(params.levels.rawValue),
                 params.colorSpace == .vivid ? 1 : 0),
-            e: SIMD4(1 / Float(max(1, source.width)), 1 / Float(max(1, source.height)), 0, 0))
+            e: SIMD4(1 / max(1, fitW), 1 / max(1, fitH), fitX, fitY),
+            f: SIMD4(fitW, fitH, upscaledLuma == nil ? 0 : 1, params.enabled ? Float(params.deband) : 0),
+            g: SIMD4(params.wantsSDRBoost ? Float(params.hdrBoost) : 0, max(1, headroom), 0, 0))
         encoder.setRenderPipelineState(state)
         encoder.setFragmentTexture(source, index: 0)
+        encoder.setFragmentTexture(upscaledLuma ?? source, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<EnhanceUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
@@ -2964,6 +3390,8 @@ final class EnhancePass {
         float4 c;
         float4 d;
         float4 e;
+        float4 f;
+        float4 g;
     };
     struct EnhanceVertexOut {
         float4 position [[position]];
@@ -3004,7 +3432,7 @@ final class EnhancePass {
         float3 ym1 = powr(y, float3(m1));
         return powr((c1 + c2 * ym1) / (1.0f + c3 * ym1), float3(m2));
     }
-    // Container value -> perceptual (sRGB-like) display value, 1.0f = SDR white.
+    // Container value -> perceptual (sRGB-like) display value, 1.0 = SDR white.
     static inline float3 toDisplay(float3 v, int mode) {
         if (mode == 1) return srgbOETF(pqToLinear100(v));
         if (mode == 2) return srgbOETF(max(v, 0.0f));
@@ -3018,34 +3446,90 @@ final class EnhancePass {
     static inline float lumaOf(float3 c, bool bt2020) {
         return bt2020 ? dot(c, float3(0.2627f, 0.6780f, 0.0593f)) : dot(c, float3(0.2126f, 0.7152f, 0.0722f));
     }
-    static inline float3 fetchD(texture2d<float, access::sample> t, float2 uv, int mode) {
-        return toDisplay(t.sample(enhanceSampler, uv).rgb, mode);
+    static inline float hash12(float2 p) {
+        return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+    }
+
+    kernel void plusExtractLuma(
+        texture2d<float, access::read> src [[texture(0)]],
+        texture2d<half, access::write> dst [[texture(1)]],
+        constant float4 &p [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+        int mode = int(p.x + 0.5f);
+        float3 c = toDisplay(src.read(gid).rgb, mode);
+        dst.write(half4(half(saturate(lumaOf(c, p.y > 0.5f)))), gid);
+    }
+
+    // Display-space color at a source uv; with neural mode the luma comes from the 2x network output.
+    static inline float3 fetchC(
+        texture2d<float, access::sample> src, texture2d<float, access::sample> y2x,
+        float2 uv, int mode, bool neural, bool bt2020, float2 outTexel
+    ) {
+        float3 c = toDisplay(src.sample(enhanceSampler, uv).rgb, mode);
+        if (neural) {
+            float2 q = outTexel * 0.25f;
+            float yn = 0.25f * (y2x.sample(enhanceSampler, uv + float2(-q.x, -q.y)).r
+                              + y2x.sample(enhanceSampler, uv + float2(q.x, -q.y)).r
+                              + y2x.sample(enhanceSampler, uv + float2(-q.x, q.y)).r
+                              + y2x.sample(enhanceSampler, uv + float2(q.x, q.y)).r);
+            c += float3(yn - lumaOf(c, bt2020));
+        }
+        return c;
     }
 
     fragment float4 plusEnhanceFragment(
         EnhanceVertexOut in [[stage_in]],
         texture2d<float, access::sample> src [[texture(0)]],
+        texture2d<float, access::sample> y2x [[texture(1)]],
         constant EnhanceUniforms &u [[buffer(0)]]
     ) {
         int mode = int(u.a.z + 0.5f);
         bool bt2020 = u.a.w > 0.5f;
+        bool neural = u.f.z > 0.5f;
         float2 texel = u.e.xy;
-        float2 uv = (floor(in.position.xy) + 0.5f) * texel;
+        float2 local = in.position.xy - u.e.zw;
+        if (local.x < 0.0f || local.y < 0.0f || local.x >= u.f.x || local.y >= u.f.y) {
+            return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        float2 uv = (floor(local) + 0.5f) * texel;
 
-        float3 cM = fetchD(src, uv, mode);
-        float3 cN = fetchD(src, uv + float2(0.0f, -texel.y), mode);
-        float3 cS = fetchD(src, uv + float2(0.0f, texel.y), mode);
-        float3 cE = fetchD(src, uv + float2(texel.x, 0.0f), mode);
-        float3 cW = fetchD(src, uv + float2(-texel.x, 0.0f), mode);
+        float3 cM = fetchC(src, y2x, uv, mode, neural, bt2020, texel);
+        float3 cN = fetchC(src, y2x, uv + float2(0.0f, -texel.y), mode, neural, bt2020, texel);
+        float3 cS = fetchC(src, y2x, uv + float2(0.0f, texel.y), mode, neural, bt2020, texel);
+        float3 cE = fetchC(src, y2x, uv + float2(texel.x, 0.0f), mode, neural, bt2020, texel);
+        float3 cW = fetchC(src, y2x, uv + float2(-texel.x, 0.0f), mode, neural, bt2020, texel);
+
+        // ---- Debanding: smooth 8-bit gradient steps, keep real edges ----
+        float deband = u.f.w;
+        if (deband > 0.001f) {
+            float h0 = hash12(in.position.xy);
+            float h1 = hash12(in.position.xy + float2(17.0f, 31.0f));
+            float ang = h0 * 6.2831853f;
+            float rad = mix(3.0f, 14.0f, h1);
+            float2 d1 = float2(cos(ang), sin(ang)) * rad * texel;
+            float2 d2 = float2(-sin(ang), cos(ang)) * rad * texel;
+            float3 s1 = fetchC(src, y2x, uv + d1, mode, neural, bt2020, texel);
+            float3 s2 = fetchC(src, y2x, uv - d1, mode, neural, bt2020, texel);
+            float3 s3 = fetchC(src, y2x, uv + d2, mode, neural, bt2020, texel);
+            float3 s4 = fetchC(src, y2x, uv - d2, mode, neural, bt2020, texel);
+            float3 avg = (s1 + s2 + s3 + s4) * 0.25f;
+            float3 diff = max(max(abs(s1 - cM), abs(s2 - cM)), max(abs(s3 - cM), abs(s4 - cM)));
+            float thr = mix(0.004f, 0.018f, deband);
+            float t = saturate(1.0f - max(diff.x, max(diff.y, diff.z)) / thr);
+            cM = mix(cM, avg, t);
+            cM += float3((h0 - h1) * (1.0f / 255.0f) * deband);
+        }
         float3 rgb = cM;
 
         // ---- Edge anti-aliasing (FXAA-style, luma-directed blur along detected edges) ----
         float aa = u.a.y;
         if (aa > 0.001f) {
-            float3 cNW = fetchD(src, uv + float2(-texel.x, -texel.y), mode);
-            float3 cNE = fetchD(src, uv + float2(texel.x, -texel.y), mode);
-            float3 cSW = fetchD(src, uv + float2(-texel.x, texel.y), mode);
-            float3 cSE = fetchD(src, uv + float2(texel.x, texel.y), mode);
+            float3 cNW = fetchC(src, y2x, uv + float2(-texel.x, -texel.y), mode, neural, bt2020, texel);
+            float3 cNE = fetchC(src, y2x, uv + float2(texel.x, -texel.y), mode, neural, bt2020, texel);
+            float3 cSW = fetchC(src, y2x, uv + float2(-texel.x, texel.y), mode, neural, bt2020, texel);
+            float3 cSE = fetchC(src, y2x, uv + float2(texel.x, texel.y), mode, neural, bt2020, texel);
             float lM = lumaOf(cM, bt2020);
             float lNW = lumaOf(cNW, bt2020), lNE = lumaOf(cNE, bt2020);
             float lSW = lumaOf(cSW, bt2020), lSE = lumaOf(cSE, bt2020);
@@ -3061,10 +3545,10 @@ final class EnhancePass {
                 float dirReduce = max((lNW + lNE + lSW + lSE) * (0.25f * 0.125f), 1.0f / 128.0f);
                 float rcpDirMin = 1.0f / (min(abs(dir.x), abs(dir.y)) + dirReduce);
                 dir = clamp(dir * rcpDirMin, float2(-8.0f), float2(8.0f)) * texel;
-                float3 rgbA = 0.5f * (fetchD(src, uv + dir * (1.0f / 3.0f - 0.5f), mode)
-                                   + fetchD(src, uv + dir * (2.0f / 3.0f - 0.5f), mode));
-                float3 rgbB = rgbA * 0.5f + 0.25f * (fetchD(src, uv - dir * 0.5f, mode)
-                                                 + fetchD(src, uv + dir * 0.5f, mode));
+                float3 rgbA = 0.5f * (fetchC(src, y2x, uv + dir * (1.0f / 3.0f - 0.5f), mode, neural, bt2020, texel)
+                                    + fetchC(src, y2x, uv + dir * (2.0f / 3.0f - 0.5f), mode, neural, bt2020, texel));
+                float3 rgbB = rgbA * 0.5f + 0.25f * (fetchC(src, y2x, uv - dir * 0.5f, mode, neural, bt2020, texel)
+                                                   + fetchC(src, y2x, uv + dir * 0.5f, mode, neural, bt2020, texel));
                 float lB = lumaOf(rgbB, bt2020);
                 float3 fx = (lB < lMin || lB > lMax) ? rgbA : rgbB;
                 float edgeW = saturate((range - 0.03f) * 6.0f);
@@ -3136,6 +3620,21 @@ final class EnhancePass {
         rgb += float3(u.b.y * 0.35f);
         float g = max(u.b.w, 0.1f);
         rgb = sign(rgb) * powr(abs(rgb), float3(1.0f / g));
+
+        // ---- SDR -> HDR brightness expansion into the display's EDR headroom ----
+        if (mode == 3) {
+            float3 sdr = saturate(rgb);
+            float3 linOut = srgbEOTF(sdr);
+            float hb = u.g.x;
+            if (hb > 0.001f) {
+                float peak = min(1.0f + 4.0f * hb, u.g.y);
+                float lum = lumaOf(sdr, false);
+                float t = saturate((lum - 0.62f) / 0.38f);
+                float gain = mix(1.0f, peak, t * t);
+                linOut *= gain;
+            }
+            return float4(linOut, 1.0f);
+        }
 
         return float4(fromDisplay(rgb, mode), 1.0f);
     }
