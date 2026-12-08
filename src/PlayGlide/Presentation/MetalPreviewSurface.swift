@@ -2820,7 +2820,7 @@ struct EnhanceParams: Codable, Sendable, Equatable {
     var colorSpace: EnhanceColorSpace = .displayP3
     var enabled: Bool = true
     var upscaler: EnhanceUpscaler = .system
-    var deband: Double = 0.4
+    var deband: Double = 0
     var hdrBoost: Double = 0
 
     /// Super Sampling presets (sharpen, antiAlias): Off, Low, Medium, High, Ultra.
@@ -2864,8 +2864,11 @@ enum EnhanceStore {
 
     static func loadFromDefaults() -> EnhanceParams {
         guard let data = UserDefaults.standard.data(forKey: defaultsKey),
-            let decoded = try? JSONDecoder().decode(EnhanceParams.self, from: data)
+            var decoded = try? JSONDecoder().decode(EnhanceParams.self, from: data)
         else { return EnhanceParams() }
+        // Lumora: neural FSRCNNX upscaling and debanding were removed from the UI.
+        decoded.upscaler = .system
+        decoded.deband = 0
         return decoded
     }
 
