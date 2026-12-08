@@ -489,9 +489,7 @@ final class WorkspaceModel {
         case .off:
             return language.text("原画直通", "Passthrough")
         case .double:
-            return settings.hybridQuality == .fast720
-                ? language.text("2× 极速", "2× Fast")
-                : language.text("2× 高清", "2× High")
+            return "2× \(settings.hybridQuality.maxLowHeight.map { "\($0)p" } ?? "1080p")"
         case .triple:
             return language.text("3× 高刷", "3× 120 Hz")
         case .quadruple:
@@ -537,9 +535,7 @@ final class WorkspaceModel {
             }
         } else if settings.interpolation == .double {
             if settings.backend == .automatic && settings.source != .window {
-                mode =
-                    settings.hybridQuality == .fast720
-                    ? language.text("2× 极速", "2× Low Latency") : language.text("2× 高清", "2× High Detail")
+                mode = "2× \(settings.hybridQuality.maxLowHeight.map { "\($0)p" } ?? "1080p")"
             } else {
                 mode = "2×"
             }
@@ -1445,12 +1441,14 @@ enum LumoraUpdateInstaller {
 
 /// Lumora: one user-facing choice that maps onto PlayGlide's interpolation settings.
 enum LumoraFrameGeneration: Int, CaseIterable, Identifiable, Sendable {
-    case off, clean, fast, quality
+    case off, clean, balanced900, balanced810, fast, quality
     var id: Self { self }
     var title: String {
         switch self {
         case .off: return "Выкл"
         case .clean: return "Нейросеть Apple · чистая (1080p)"
+        case .balanced900: return "Нейросеть Apple · сбалансированная (900p)"
+        case .balanced810: return "Нейросеть Apple · сбалансированная (810p)"
         case .fast: return "Нейросеть Apple · быстрая (720p)"
         case .quality: return "Нейросеть Apple · макс. качество (выше задержка)"
         }
@@ -1458,9 +1456,20 @@ enum LumoraFrameGeneration: Int, CaseIterable, Identifiable, Sendable {
     var shortTitle: String {
         switch self {
         case .off: return "Выкл"
-        case .clean: return "Чистая"
-        case .fast: return "Быстрая"
+        case .clean: return "1080p"
+        case .balanced900: return "900p"
+        case .balanced810: return "810p"
+        case .fast: return "720p"
         case .quality: return "Качество"
+        }
+    }
+    var hybridQuality: HybridQuality? {
+        switch self {
+        case .clean: return .hd1080
+        case .balanced900: return .mid900
+        case .balanced810: return .mid810
+        case .fast: return .fast720
+        case .off, .quality: return nil
         }
     }
 }
@@ -1470,21 +1479,22 @@ extension WorkspaceModel {
         get {
             if draft.interpolation == .off { return .off }
             if draft.backend == .frameRateConversion { return .quality }
-            return draft.hybridQuality == .fast720 ? .fast : .clean
+            switch draft.hybridQuality {
+            case .fast720: return .fast
+            case .mid900: return .balanced900
+            case .mid810: return .balanced810
+            case .hd1080: return .clean
+            }
         }
         set {
             var next = draft
             switch newValue {
             case .off:
                 next.interpolation = .off
-            case .clean:
+            case .clean, .balanced900, .balanced810, .fast:
                 next.interpolation = .double
                 next.backend = .automatic
-                next.hybridQuality = .hd1080
-            case .fast:
-                next.interpolation = .double
-                next.backend = .automatic
-                next.hybridQuality = .fast720
+                next.hybridQuality = newValue.hybridQuality ?? .hd1080
             case .quality:
                 next.interpolation = .double
                 next.backend = .frameRateConversion
