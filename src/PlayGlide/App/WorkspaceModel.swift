@@ -421,8 +421,22 @@ final class WorkspaceModel {
     }
 
     func openUpdateDownloadPage() {
-        let url = updateStatus.availableUpdate?.releaseURL ?? ReleaseUpdateChecker.releasesPageURL
-        NSWorkspace.shared.open(url)
+        let pageURL = updateStatus.availableUpdate?.releaseURL ?? ReleaseUpdateChecker.releasesPageURL
+        guard let downloadURL = updateStatus.availableUpdate?.downloadURL else {
+            NSWorkspace.shared.open(pageURL)
+            return
+        }
+        updateStatus = .checking
+        Task { @MainActor [self] in
+            do {
+                try await LumoraUpdateInstaller.install(from: downloadURL)
+            } catch {
+                print("Lumora: update install failed: \(error)")
+                self.updateStatus = .failed(
+                    AppText("更新安装失败", "Update failed: \(error.localizedDescription)"))
+                NSWorkspace.shared.open(pageURL)
+            }
+        }
     }
     var overloaded: Bool { telemetry.overloaded }
     var performanceMessage: AppText { telemetry.performanceMessage(active: active) }
@@ -1363,6 +1377,62 @@ enum SessionState: String {
         case .starting: AppText("准备输入与处理器…", "Preparing Capture…")
         case .running: AppText("运行中", "Running")
         case .stopping: AppText("正在停止…", "Stopping…")
+        }
+    }
+}
+
+
+/// Lumora: downloads the zipped app from the public releases repository, swaps the installed bundle once the
+/// app has quit, and relaunches the new version.
+enum LumoraUpdateInstaller {
+    struct InstallError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    @MainActor
+    static func install(from url: URL) async throws {
+        let (downloaded, response) = try await URLSession.shared.download(from: url)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw InstallError(message: "HTTP \(http.statusCode)")
+        }
+        let fileManager = FileManager.default
+        let work = fileManager.temporaryDirectory.appendingPathComponent("LumoraUpdate-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: work, withIntermediateDirectories: true)
+        let zip = work.appendingPathComponent("update.zip")
+        try fileManager.moveItem(at: downloaded, to: zip)
+        try run("/usr/bin/ditto", ["-x", "-k", zip.path, work.appendingPathComponent("unpacked").path])
+        let unpacked = work.appendingPathComponent("unpacked")
+        guard
+            let newApp = try fileManager.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
+                .first(where: { $0.pathExtension == "app" })
+        else { throw InstallError(message: "в архиве нет приложения") }
+        let target = Bundle.main.bundleURL
+        guard target.pathExtension == "app" else { throw InstallError(message: "неизвестный путь установки") }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let script = """
+            while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 0.2; done
+            /bin/rm -rf "\(target.path)"
+            /usr/bin/ditto "\(newApp.path)" "\(target.path)"
+            /usr/bin/xattr -dr com.apple.quarantine "\(target.path)" 2>/dev/null
+            /usr/bin/open "\(target.path)"
+            /bin/rm -rf "\(work.path)"
+            """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        try process.run()
+        NSApp.terminate(nil)
+    }
+
+    private static func run(_ tool: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw InstallError(message: "\(tool) завершился с кодом \(process.terminationStatus)")
         }
     }
 }
