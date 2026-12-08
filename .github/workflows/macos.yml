@@ -29,7 +29,7 @@ jobs:
         run: |
           build_settings=(CODE_SIGNING_ALLOWED=NO SWIFT_ACTIVE_COMPILATION_CONDITIONS=
             "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER")
-          package=PlayGlide-macOS-arm64
+          package=Lumora-macOS-arm64
           semantic_version=""
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             if [[ ! "$GITHUB_REF_NAME" =~ ^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
@@ -38,7 +38,7 @@ jobs:
             fi
             build_settings+=("MARKETING_VERSION=${BASH_REMATCH[1]}")
             semantic_version="${GITHUB_REF_NAME#v}"
-            package="PlayGlide-${GITHUB_REF_NAME}-macOS-arm64"
+            package="Lumora-${GITHUB_REF_NAME}-macOS-arm64"
           fi
 
           xcodebuild -version
@@ -66,11 +66,11 @@ jobs:
 
           image_root="$RUNNER_TEMP/dmg-root"
           mkdir -p "$image_root" dist
-          ditto "$app" "$image_root/PlayGlide.app"
+          ditto "$app" "$image_root/Lumora.app"
           ln -s /Applications "$image_root/Applications"
-          hdiutil create -volname PlayGlide -srcfolder "$image_root" -format UDZO "dist/$package.dmg"
+          hdiutil create -volname Lumora -srcfolder "$image_root" -format UDZO "dist/$package.dmg"
           hdiutil verify "dist/$package.dmg"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/$package.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$image_root/Lumora.app" "dist/$package.zip"
           if [[ "$GITHUB_REF_TYPE" == tag && -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
             cp "docs/releases/$GITHUB_REF_NAME.md" dist/RELEASE_NOTES.md
           fi
@@ -78,7 +78,7 @@ jobs:
           shasum -a 256 "$package.dmg" "$package.zip" > SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: PlayGlide-macOS-arm64
+          name: Lumora-macOS-arm64
           path: |
             dist/*.dmg
             dist/*.zip
@@ -96,7 +96,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: PlayGlide-macOS-arm64
+          name: Lumora-macOS-arm64
           path: dist
       - name: Publish GitHub Release
         shell: bash
@@ -105,7 +105,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check SHA256SUMS.txt
-          release_options=(--verify-tag --title "PlayGlide $GITHUB_REF_NAME")
+          release_options=(--verify-tag --title "Lumora $GITHUB_REF_NAME")
           if [[ -s RELEASE_NOTES.md ]]; then
             release_options+=(--notes-file RELEASE_NOTES.md)
           else
@@ -114,6 +114,6 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             release_options+=(--prerelease)
           fi
-          package="PlayGlide-${GITHUB_REF_NAME}-macOS-arm64"
+          package="Lumora-${GITHUB_REF_NAME}-macOS-arm64"
           gh release create "$GITHUB_REF_NAME" "$package.dmg" "$package.zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" "${release_options[@]}"
