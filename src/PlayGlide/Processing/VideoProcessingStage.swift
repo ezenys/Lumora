@@ -512,9 +512,14 @@ actor FrameProcessor: VideoProcessingStage {
             let baseLow = HybridInterpolator.lowSize(
                 for: size, maxHeight: plan.multiplier >= 3 ? 720 : hybridHeight,
                 allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
+                ?? HybridInterpolator.lowSize(for: size, maxHeight: 720)
         {
             let preferredLow = HybridInterpolator.preferredVTLowSize(for: size, baseLow: baseLow)
-            let candidates = preferredLow == baseLow ? [baseLow] : [preferredLow, baseLow]
+            var candidates = preferredLow == baseLow ? [baseLow] : [preferredLow, baseLow]
+            // Lumora: if a custom engine size is rejected, fall back to the proven 720p engine.
+            if let safeLow = HybridInterpolator.lowSize(for: size, maxHeight: 720), !candidates.contains(safeLow) {
+                candidates.append(safeLow)
+            }
             let enablesME =
                 settings.source == .window ? false : HybridInterpolator.DetailMode.configured.usesMotion
             var lastError: (any Error)?
