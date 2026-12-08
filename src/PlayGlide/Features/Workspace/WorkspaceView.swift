@@ -63,6 +63,20 @@ struct WorkspaceView: View {
             }
             .ignoresSafeArea(.container, edges: model.immersive ? .all : [])
         }
+        .overlay(alignment: .trailing) {
+            if model.previewOnly && model.fullscreenInspectorVisible {
+                SessionInspector(model: model, language: language)
+                    .frame(width: 316)
+                    .frame(maxHeight: .infinity)
+                    .background(.regularMaterial)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1)
+                    }
+                    .ignoresSafeArea(.container, edges: model.immersive ? .all : [])
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: model.fullscreenInspectorVisible)
         .toolbarVisibility(model.immersive ? .hidden : .visible, for: .windowToolbar)
         .onExitCommand {
             if model.immersive {
