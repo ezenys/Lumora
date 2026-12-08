@@ -1,3 +1,5 @@
+> **Lumora** — личная сборка на основе PlayGlide: нейросетевой апскейл, улучшение картинки и автообновление.
+
 <div align="center">
 
 <img src="src/PlayGlide/Resources/Assets.xcassets/AppIcon.appiconset/icon_256x256.png" width="128" height="128" alt="PlayGlide App Icon" />
