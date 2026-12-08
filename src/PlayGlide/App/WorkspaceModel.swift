@@ -60,6 +60,9 @@ final class WorkspaceModel {
     private static let inspectorVisibleKey = "com.eliosxie.PlayGlide.inspectorVisible"
     private static let fullscreenHUDVisibleKey = "com.eliosxie.PlayGlide.fullscreenHUDVisible"
 
+    /// Lumora: settings panel floating over the picture in fullscreen / expanded preview (⌘,).
+    var fullscreenInspectorVisible = false
+
     var inspectorVisible = true {
         didSet {
             guard !loadingPreferences, let defaults else { return }
@@ -215,6 +218,8 @@ final class WorkspaceModel {
             loadingPreferences = true
             if let saved = SessionPreferences.load(from: defaults) {
                 saved.apply(to: &draft)
+                // Lumora is capture-card only.
+                if draft.source == .window { draft.source = .captureCard }
                 audioControls = saved.audioControls
                 preferredCaptureDeviceID = saved.deviceID
                 preferredFormatByDeviceID = saved.preferredFormatByDeviceID
@@ -1433,6 +1438,66 @@ enum LumoraUpdateInstaller {
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             throw InstallError(message: "\(tool) завершился с кодом \(process.terminationStatus)")
+        }
+    }
+}
+
+
+/// Lumora: one user-facing choice that maps onto PlayGlide's interpolation settings.
+enum LumoraFrameGeneration: Int, CaseIterable, Identifiable, Sendable {
+    case off, clean, fast, quality
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .off: return "Выкл"
+        case .clean: return "Нейросеть Apple · чистая (1080p)"
+        case .fast: return "Нейросеть Apple · быстрая (720p)"
+        case .quality: return "Нейросеть Apple · макс. качество (выше задержка)"
+        }
+    }
+    var shortTitle: String {
+        switch self {
+        case .off: return "Выкл"
+        case .clean: return "Чистая"
+        case .fast: return "Быстрая"
+        case .quality: return "Качество"
+        }
+    }
+}
+
+extension WorkspaceModel {
+    var lumoraFrameGeneration: LumoraFrameGeneration {
+        get {
+            if draft.interpolation == .off { return .off }
+            if draft.backend == .frameRateConversion { return .quality }
+            return draft.hybridQuality == .fast720 ? .fast : .clean
+        }
+        set {
+            var next = draft
+            switch newValue {
+            case .off:
+                next.interpolation = .off
+            case .clean:
+                next.interpolation = .double
+                next.backend = .automatic
+                next.hybridQuality = .hd1080
+            case .fast:
+                next.interpolation = .double
+                next.backend = .automatic
+                next.hybridQuality = .fast720
+            case .quality:
+                next.interpolation = .double
+                next.backend = .frameRateConversion
+            }
+            draft = next
+        }
+    }
+
+    func toggleSettingsPanel() {
+        if previewOnly {
+            fullscreenInspectorVisible.toggle()
+        } else {
+            inspectorVisible.toggle()
         }
     }
 }
