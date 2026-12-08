@@ -122,6 +122,8 @@ struct AvailableReleaseUpdate: Sendable, Equatable {
     let title: String
     let releaseURL: URL
     let notesSummary: String?
+    /// Lumora: direct link to the zipped app bundle for one-click install.
+    var downloadURL: URL? = nil
 }
 
 enum UpdateCheckStatus: Sendable, Equatable {
@@ -138,10 +140,10 @@ enum UpdateCheckStatus: Sendable, Equatable {
 }
 
 struct ReleaseUpdateChecker: Sendable {
-    static let repositoryPath = "denisilico-sys/PlayGlide-Plus"
+    static let repositoryPath = "ezenys/Lumora-releases"
     static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(repositoryPath)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repositoryPath)/releases/latest")!
-    static let automaticCheckInterval: TimeInterval = 24 * 60 * 60
+    static let automaticCheckInterval: TimeInterval = 60 * 60
     static let lastCheckKey = "com.eliosxie.PlayGlide.lastUpdateCheckAt"
     static let dismissedTagKey = "com.eliosxie.PlayGlide.dismissedUpdateTag"
 
@@ -152,6 +154,17 @@ struct ReleaseUpdateChecker: Sendable {
         let draft: Bool?
         let prerelease: Bool?
         let body: String?
+        let assets: [Asset]?
+
+        struct Asset: Decodable {
+            let name: String
+            let browserDownloadURL: String
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case browserDownloadURL = "browser_download_url"
+            }
+        }
 
         enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
@@ -160,11 +173,12 @@ struct ReleaseUpdateChecker: Sendable {
             case draft
             case prerelease
             case body
+            case assets
         }
     }
 
-    // Lumora is a private build: never offer upstream PlayGlide releases as updates.
-    static let isDisabledByEnvironment = true
+    static let isDisabledByEnvironment =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DISABLE_UPDATE_CHECK"] == "1"
 
     static func shouldRunAutomaticCheck(lastCheckedAt: Date?, now: Date = Date()) -> Bool {
         guard !isDisabledByEnvironment else { return false }
@@ -181,17 +195,19 @@ struct ReleaseUpdateChecker: Sendable {
         guard remoteVersion > currentVersion else { return nil }
         let releaseURL = validatedReleaseURL(payload.htmlURL) ?? releasesPageURL
         let cleanTitle =
-            payload.name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "PlayGlide \(payload.tagName)"
+            payload.name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Lumora \(payload.tagName)"
         let summary = payload.body?
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty && !$0.hasPrefix("#") })
+        let zipAsset = payload.assets?.first { $0.name.hasSuffix(".zip") && $0.name.hasPrefix("Lumora") }
         return AvailableReleaseUpdate(
             version: remoteVersion,
             tagName: payload.tagName,
             title: cleanTitle,
             releaseURL: releaseURL,
-            notesSummary: summary)
+            notesSummary: summary,
+            downloadURL: validatedReleaseURL(zipAsset?.browserDownloadURL))
     }
 
     static func validatedReleaseURL(_ raw: String?) -> URL? {
@@ -222,7 +238,7 @@ struct ReleaseUpdateChecker: Sendable {
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: latestReleaseAPIURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("PlayGlide/\(current.marketingVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Lumora/\(current.marketingVersion)", forHTTPHeaderField: "User-Agent")
         do {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
