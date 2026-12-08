@@ -398,8 +398,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         guard authorized else {
             throw PipelineError(
                 AppText(
-                    "相机权限未允许；请在系统设置 → 隐私与安全性 → 相机中允许 PlayGlide",
-                    "Allow PlayGlide to use the camera in System Settings → Privacy & Security → Camera."))
+                    "相机权限未允许；请在系统设置 → 隐私与安全性 → 相机中允许 Lumora",
+                    "Allow Lumora to use the camera in System Settings → Privacy & Security → Camera."))
         }
         try Task.checkCancellation()
         guard !stopRequested else { throw CancellationError() }
@@ -473,8 +473,8 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
             guard audioAuthorized else {
                 throw PipelineError(
                     AppText(
-                        "音频权限未允许；请在系统设置 → 隐私与安全性 → 麦克风中允许 PlayGlide，或关闭采集卡音频",
-                        "Allow PlayGlide to use the microphone in System Settings → Privacy & Security → Microphone, or turn off capture audio."
+                        "音频权限未允许；请在系统设置 → 隐私与安全性 → 麦克风中允许 Lumora，或关闭采集卡音频",
+                        "Allow Lumora to use the microphone in System Settings → Privacy & Security → Microphone, or turn off capture audio."
                     ))
             }
             try Task.checkCancellation()
