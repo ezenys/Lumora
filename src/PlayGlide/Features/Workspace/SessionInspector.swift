@@ -1047,6 +1047,14 @@ private struct EnhanceCard: View {
         }
     }
 
+    private func upscalerTitle(_ value: EnhanceUpscaler) -> String {
+        switch value {
+        case .system: return "Обычный (MetalFX / как в настройках)"
+        case .fsrcnnx8: return "Нейросеть FSRCNNX 8 (быстрая)"
+        case .fsrcnnx16: return "Нейросеть FSRCNNX 16 (качество, тяжёлая)"
+        }
+    }
+
     private func levelsTitle(_ value: EnhanceLevels) -> String {
         switch value {
         case .auto: return "Авто (как есть)"
@@ -1080,6 +1088,33 @@ private struct EnhanceCard: View {
                 EnhanceSlider(
                     title: "Сглаживание краёв", value: $enhance.params.antiAlias, range: 0...1, neutral: 0,
                     format: { "\(Int(($0 * 100).rounded()))%" })
+                EnhanceSlider(
+                    title: "Дебандинг (убрать полосы на небе)", value: $enhance.params.deband, range: 0...1,
+                    neutral: 0, format: { "\(Int(($0 * 100).rounded()))%" })
+
+                InspectorField("Апскейл") {
+                    StudioMenuButton(
+                        title: upscalerTitle(enhance.params.upscaler),
+                        options: EnhanceUpscaler.allCases.map { value in
+                            StudioMenuOption(upscalerTitle(value), isSelected: enhance.params.upscaler == value) {
+                                enhance.params.upscaler = value
+                            }
+                        })
+                }
+                if enhance.params.upscaler != .system {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                        Text(
+                            NeuralModelStore.shared.statusText(for: enhance.params.upscaler)
+                                + " · апскейл MetalFX в настройках выше должен быть выключен")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                EnhanceSlider(
+                    title: "Расширение яркости (HDR на XDR-экране)", value: $enhance.params.hdrBoost, range: 0...1,
+                    neutral: 0, format: { $0 < 0.001 ? "Выкл" : "\(Int(($0 * 100).rounded()))%" })
 
                 InspectorField("Цветовое пространство") {
                     StudioMenuButton(
