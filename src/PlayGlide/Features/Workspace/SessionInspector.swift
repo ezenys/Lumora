@@ -310,22 +310,29 @@ struct SessionInspector: View {
             }
 
             let targets = model.availableUpscalingTargets
-            if !targets.isEmpty {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.06))
-                    .frame(height: 1)
-                HStack {
-                    Text(language.text("MetalFX 超分", "MetalFX Upscaling"))
-                        .font(.callout)
-                    Spacer()
-                    StudioSwitch(
-                        isOn: Binding(
-                            get: { model.draft.upscaling == .metalFXSpatial },
-                            set: { model.draft.upscaling = $0 ? .metalFXSpatial : .off }
-                        ),
-                        label: language.text("MetalFX 超分", "MetalFX Upscaling")
-                    )
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 1)
+            InspectorField("Апскейл") {
+                StudioMenuButton(
+                    title: Self.upscaleChoiceTitles[upscaleChoice],
+                    options: Self.upscaleChoiceTitles.enumerated().map { index, title in
+                        StudioMenuOption(
+                            title, isSelected: upscaleChoice == index, isEnabled: index != 1 || !targets.isEmpty
+                        ) {
+                            setUpscaleChoice(index)
+                        }
+                    })
+            }
+            if upscaleChoice >= 2 {
+                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                    Text(NeuralModelStore.shared.statusText(for: EnhanceModel.shared.params.upscaler))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            if !targets.isEmpty {
                 if model.draft.upscaling != .off {
                     InspectorField(language.text("输出目标", "Target Size")) {
                         StudioMenuButton(
@@ -343,6 +350,27 @@ struct SessionInspector: View {
                 }
             }
         }
+    }
+
+    private static let upscaleChoiceTitles = [
+        "Выкл", "MetalFX", "Нейросеть FSRCNNX 8 (быстрая)", "Нейросеть FSRCNNX 16 (качество, тяжёлая)",
+    ]
+
+    /// 0 = off, 1 = MetalFX, 2 = FSRCNNX 8, 3 = FSRCNNX 16 (one menu for both upscaler families).
+    private var upscaleChoice: Int {
+        let enhance = EnhanceModel.shared.params
+        if enhance.enabled, enhance.upscaler != .system {
+            return enhance.upscaler == .fsrcnnx8 ? 2 : 3
+        }
+        return model.draft.upscaling == .metalFXSpatial ? 1 : 0
+    }
+
+    private func setUpscaleChoice(_ choice: Int) {
+        model.draft.upscaling = choice == 1 ? .metalFXSpatial : .off
+        var params = EnhanceModel.shared.params
+        params.upscaler = choice == 2 ? .fsrcnnx8 : (choice == 3 ? .fsrcnnx16 : .system)
+        if choice >= 2 { params.enabled = true }
+        EnhanceModel.shared.params = params
     }
 
     private func shortInterpolationTitle(_ mode: InterpolationStrategy) -> String {
@@ -1047,14 +1075,6 @@ private struct EnhanceCard: View {
         }
     }
 
-    private func upscalerTitle(_ value: EnhanceUpscaler) -> String {
-        switch value {
-        case .system: return "Обычный (MetalFX / как в настройках)"
-        case .fsrcnnx8: return "Нейросеть FSRCNNX 8 (быстрая)"
-        case .fsrcnnx16: return "Нейросеть FSRCNNX 16 (качество, тяжёлая)"
-        }
-    }
-
     private func levelsTitle(_ value: EnhanceLevels) -> String {
         switch value {
         case .auto: return "Авто (как есть)"
@@ -1091,26 +1111,6 @@ private struct EnhanceCard: View {
                 EnhanceSlider(
                     title: "Дебандинг (убрать полосы на небе)", value: $enhance.params.deband, range: 0...1,
                     neutral: 0, format: { "\(Int(($0 * 100).rounded()))%" })
-
-                InspectorField("Апскейл") {
-                    StudioMenuButton(
-                        title: upscalerTitle(enhance.params.upscaler),
-                        options: EnhanceUpscaler.allCases.map { value in
-                            StudioMenuOption(upscalerTitle(value), isSelected: enhance.params.upscaler == value) {
-                                enhance.params.upscaler = value
-                            }
-                        })
-                }
-                if enhance.params.upscaler != .system {
-                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                        Text(
-                            NeuralModelStore.shared.statusText(for: enhance.params.upscaler)
-                                + " · апскейл MetalFX в настройках выше должен быть выключен")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
 
                 EnhanceSlider(
                     title: "Расширение яркости (HDR на XDR-экране)", value: $enhance.params.hdrBoost, range: 0...1,
