@@ -32,6 +32,7 @@ struct SessionInspector: View {
                     .disabled(model.choosingWindow)
 
                     signalCard
+                    EnhanceCard()
                     motionCard
                     if model.draft.source == .captureCard {
                         audioCard
@@ -1017,6 +1018,157 @@ private struct InspectorField<Content: View>: View {
                 .foregroundStyle(.secondary)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+
+// MARK: - PlayGlide Plus: picture enhancement card
+
+private struct EnhanceCard: View {
+    @Bindable private var enhance = EnhanceModel.shared
+    @State private var gradingExpanded = false
+
+    private var superSamplingLevel: Int {
+        let s = enhance.params.sharpen
+        let a = enhance.params.antiAlias
+        let presets: [(Double, Double)] = [(0, 0), (0.25, 0.35), (0.45, 0.55), (0.65, 0.75), (0.9, 1.0)]
+        return presets.firstIndex { abs($0.0 - s) < 0.001 && abs($0.1 - a) < 0.001 } ?? -1
+    }
+
+    private static let superSamplingTitles = ["Выкл", "Низкая", "Средняя", "Высокая", "Ультра"]
+
+    private func colorSpaceTitle(_ value: EnhanceColorSpace) -> String {
+        switch value {
+        case .standard: return "Стандарт (sRGB)"
+        case .displayP3: return "Display P3"
+        case .adobeRGB: return "Adobe RGB"
+        case .vivid: return "Яркий (Vivid)"
+        }
+    }
+
+    private func levelsTitle(_ value: EnhanceLevels) -> String {
+        switch value {
+        case .auto: return "Авто (как есть)"
+        case .expand: return "Расширить (картинка блёклая)"
+        case .compress: return "Сжать (провалы в тенях)"
+        }
+    }
+
+    var body: some View {
+        InspectorCard(
+            title: "Улучшение картинки",
+            icon: "wand.and.stars",
+            headerTrailing: {
+                StudioSwitch(isOn: $enhance.params.enabled, label: "Улучшение картинки")
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                InspectorField("Супердискретизация (резкость + сглаживание)") {
+                    StudioMenuButton(
+                        title: superSamplingLevel >= 0
+                            ? Self.superSamplingTitles[superSamplingLevel] : "Своя настройка",
+                        options: Self.superSamplingTitles.enumerated().map { index, title in
+                            StudioMenuOption(title, isSelected: superSamplingLevel == index) {
+                                enhance.applySuperSamplingPreset(index)
+                            }
+                        })
+                }
+                EnhanceSlider(
+                    title: "Резкость", value: $enhance.params.sharpen, range: 0...1, neutral: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" })
+                EnhanceSlider(
+                    title: "Сглаживание краёв", value: $enhance.params.antiAlias, range: 0...1, neutral: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" })
+
+                InspectorField("Цветовое пространство") {
+                    StudioMenuButton(
+                        title: colorSpaceTitle(enhance.params.colorSpace),
+                        options: EnhanceColorSpace.allCases.map { value in
+                            StudioMenuOption(colorSpaceTitle(value), isSelected: enhance.params.colorSpace == value) {
+                                enhance.params.colorSpace = value
+                            }
+                        })
+                }
+                InspectorField("Диапазон (Limited / Full)") {
+                    StudioMenuButton(
+                        title: levelsTitle(enhance.params.levels),
+                        options: EnhanceLevels.allCases.map { value in
+                            StudioMenuOption(levelsTitle(value), isSelected: enhance.params.levels == value) {
+                                enhance.params.levels = value
+                            }
+                        })
+                }
+
+                StudioDisclosureRow(title: "Цветокоррекция", isExpanded: $gradingExpanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        EnhanceSlider(
+                            title: "Экспозиция", value: $enhance.params.exposure, range: -2...2, neutral: 0,
+                            format: { String(format: "%+.2f EV", $0) })
+                        EnhanceSlider(
+                            title: "Яркость", value: $enhance.params.brightness, range: -0.5...0.5, neutral: 0,
+                            format: { String(format: "%+.0f", $0 * 200) })
+                        EnhanceSlider(
+                            title: "Контраст", value: $enhance.params.contrast, range: 0.5...1.5, neutral: 1,
+                            format: { String(format: "%+.0f", ($0 - 1) * 200) })
+                        EnhanceSlider(
+                            title: "Гамма", value: $enhance.params.gamma, range: 0.5...2, neutral: 1,
+                            format: { String(format: "%.2f", $0) })
+                        EnhanceSlider(
+                            title: "Тени", value: $enhance.params.shadows, range: -1...1, neutral: 0,
+                            format: { String(format: "%+.0f", $0 * 100) })
+                        EnhanceSlider(
+                            title: "Света", value: $enhance.params.highlights, range: -1...1, neutral: 0,
+                            format: { String(format: "%+.0f", $0 * 100) })
+                        EnhanceSlider(
+                            title: "Насыщенность", value: $enhance.params.saturation, range: 0...2, neutral: 1,
+                            format: { String(format: "%+.0f", ($0 - 1) * 100) })
+                        EnhanceSlider(
+                            title: "Сочность (Vibrance)", value: $enhance.params.vibrance, range: -1...1, neutral: 0,
+                            format: { String(format: "%+.0f", $0 * 100) })
+                        EnhanceSlider(
+                            title: "Температура", value: $enhance.params.temperature, range: -1...1, neutral: 0,
+                            format: { String(format: "%+.0f", $0 * 100) })
+                        EnhanceSlider(
+                            title: "Оттенок", value: $enhance.params.tint, range: -1...1, neutral: 0,
+                            format: { String(format: "%+.0f", $0 * 100) })
+                        Button("Сбросить всё по умолчанию") {
+                            enhance.reset()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    .padding(.top, 8)
+                }
+            }
+            .disabled(!enhance.params.enabled)
+            .opacity(enhance.params.enabled ? 1 : 0.5)
+        }
+    }
+}
+
+private struct EnhanceSlider: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let neutral: Double
+    let format: (Double) -> String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(format(value))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(abs(value - neutral) < 0.0005 ? .secondary : .primary)
+                    .onTapGesture(count: 2) { value = neutral }
+                    .help("Двойной клик — сбросить")
+            }
+            Slider(value: $value, in: range)
+                .controlSize(.small)
         }
     }
 }
