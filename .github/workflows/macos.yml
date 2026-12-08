@@ -39,6 +39,8 @@ jobs:
             build_settings+=("MARKETING_VERSION=${BASH_REMATCH[1]}")
             semantic_version="${GITHUB_REF_NAME#v}"
             package="Lumora-${GITHUB_REF_NAME}-macOS-arm64"
+          else
+            build_settings+=("MARKETING_VERSION=1.7.$GITHUB_RUN_NUMBER")
           fi
 
           xcodebuild -version
@@ -117,3 +119,27 @@ jobs:
           package="Lumora-${GITHUB_REF_NAME}-macOS-arm64"
           gh release create "$GITHUB_REF_NAME" "$package.dmg" "$package.zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" "${release_options[@]}"
+
+  publish-lumora:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Lumora-macOS-arm64
+          path: dist
+      - name: Publish to the public Lumora releases repository
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::RELEASES_TOKEN secret is not set; skipping publish"
+            exit 0
+          fi
+          version="1.7.$GITHUB_RUN_NUMBER"
+          gh release create "v$version" Lumora-macOS-arm64.zip Lumora-macOS-arm64.dmg \
+            --repo ezenys/Lumora-releases --title "Lumora $version" --notes "$COMMIT_MESSAGE"
