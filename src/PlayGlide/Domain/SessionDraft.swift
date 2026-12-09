@@ -1,5 +1,6 @@
 import CoreMedia
 import Foundation
+import Synchronization
 
 enum BuildFeatures {
     #if PLAYGLIDE_DEVELOPMENT
@@ -659,10 +660,11 @@ enum UpscalingStrategy: String, CaseIterable, Identifiable, Sendable, Codable {
 }
 
 enum OutputPreset: String, CaseIterable, Identifiable, Sendable, Codable {
-    case double, qhd1440, uhd4K
+    case display, double, qhd1440, uhd4K
     var id: Self { self }
     var title: AppText {
         switch self {
+        case .display: AppText("适配屏幕", "Fit Display (\(DisplayTarget.size.map { "\($0.width) × \($0.height)" } ?? "4K"))")
         case .double: AppText("宽高各 2×", "2× Width and Height")
         case .qhd1440: "2560 × 1440"
         case .uhd4K: "3840 × 2160"
@@ -670,6 +672,7 @@ enum OutputPreset: String, CaseIterable, Identifiable, Sendable, Codable {
     }
     func size(for source: VideoSize) -> VideoSize {
         switch self {
+        case .display: DisplayTarget.fitted(source)
         case .double: VideoSize(width: source.width * 2, height: source.height * 2)
         case .qhd1440: InputPreset.qhd1440.size
         case .uhd4K: InputPreset.uhd4K.size
@@ -681,6 +684,28 @@ enum OutputPreset: String, CaseIterable, Identifiable, Sendable, Codable {
         let limit = InputPreset.uhd4K.size
         return output.width > source.width && output.height > source.height
             && output.width <= limit.width && output.height <= limit.height
+    }
+}
+
+/// Lumora: pixel size of the display the picture is shown on, so MetalFX can upscale straight to it
+/// instead of rendering 4K and letting the GPU shrink it again (two resamples = softer image).
+enum DisplayTarget {
+    private static let state = Mutex<VideoSize?>(nil)
+    static var size: VideoSize? { state.withLock { $0 } }
+    static func update(width: Int, height: Int) {
+        guard width >= 64, height >= 64 else { return }
+        state.withLock { $0 = VideoSize(width: width, height: height) }
+    }
+    /// Largest even size with the source's aspect ratio that fits the display (capped at 4K).
+    static func fitted(_ source: VideoSize) -> VideoSize {
+        guard let display = size, source.width > 0, source.height > 0 else { return InputPreset.uhd4K.size }
+        let limit = InputPreset.uhd4K.size
+        let scale = min(
+            Double(display.width) / Double(source.width), Double(display.height) / Double(source.height),
+            Double(limit.width) / Double(source.width), Double(limit.height) / Double(source.height))
+        return VideoSize(
+            width: Int((Double(source.width) * scale / 2).rounded(.down)) * 2,
+            height: Int((Double(source.height) * scale / 2).rounded(.down)) * 2)
     }
 }
 
