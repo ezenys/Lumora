@@ -339,7 +339,10 @@ struct SessionInspector: View {
     }
 
     private func setUpscaleChoice(_ choice: Int) {
-        model.draft.upscaling = choice == 1 ? .metalFXSpatial : .off
+        var next = model.draft
+        next.upscaling = choice == 1 ? .metalFXSpatial : .off
+        if choice == 1, model.availableUpscalingTargets.contains(.display) { next.outputPreset = .display }
+        model.draft = next
     }
 
     private func shortInterpolationTitle(_ mode: InterpolationStrategy) -> String {
@@ -1077,6 +1080,10 @@ private struct EnhanceCard: View {
                 EnhanceSlider(
                     title: "Сглаживание краёв", value: $enhance.params.antiAlias, range: 0...1, neutral: 0,
                     format: { "\(Int(($0 * 100).rounded()))%" })
+                EnhanceSlider(
+                    title: "Стабилизация генерации кадров (меньше шума)", value: $enhance.params.fgStabilize,
+                    range: 0...1, neutral: 0,
+                    format: { $0 < 0.001 ? "Выкл" : "\(Int(($0 * 100).rounded()))%" })
 
                 EnhanceSlider(
                     title: "Расширение яркости (HDR на XDR-экране)", value: $enhance.params.hdrBoost, range: 0...1,
