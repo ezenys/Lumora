@@ -41,6 +41,14 @@ struct PlayGlideApp: App {
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.system
     @AppStorage("com.eliosxie.PlayGlide.lightAppearance") private var usesLightAppearance = false
 
+    @MainActor
+    static func refreshDisplayTarget() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let scale = screen.backingScaleFactor
+        DisplayTarget.update(
+            width: Int((screen.frame.width * scale).rounded()), height: Int((screen.frame.height * scale).rounded()))
+    }
+
     var body: some Scene {
         let interfaceLanguage = language.resolved
         Window("Lumora", id: "workspace") {
@@ -52,6 +60,7 @@ struct PlayGlideApp: App {
             .preferredColorScheme(usesLightAppearance ? .light : .dark)
             .frame(minWidth: 1000, minHeight: 680)
             .task {
+                Self.refreshDisplayTarget()
                 SystemDisplayHDRController.shared.restoreOrphanedManagedDisplays()
                 await workspace.checkForUpdatesIfDue()
                 #if PLAYGLIDE_DEVELOPMENT
@@ -60,6 +69,11 @@ struct PlayGlideApp: App {
                         workspace.start()
                     }
                 #endif
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            ) { _ in
+                Self.refreshDisplayTarget()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 Task { await workspace.checkForUpdatesIfDue() }
@@ -183,17 +197,37 @@ struct LumoraOptionsMenu: View {
             set: { EnhanceModel.shared.params.hdrBoost = Double($0) / 4 })
     }
 
+    private var stabilizeLevel: Binding<Int> {
+        Binding(
+            get: { Int((EnhanceModel.shared.params.fgStabilize * 4).rounded()) },
+            set: { EnhanceModel.shared.params.fgStabilize = Double($0) / 4 })
+    }
+
     var body: some View {
         Picker("Генерация кадров", selection: $workspace.lumoraFrameGeneration) {
             ForEach(LumoraFrameGeneration.allCases) { mode in
                 Text(mode.title).tag(mode)
             }
         }
+        Picker("Стабилизация генерации (меньше шума)", selection: stabilizeLevel) {
+            Text("Выкл").tag(0)
+            Text("25%").tag(1)
+            Text("50%").tag(2)
+            Text("75%").tag(3)
+            Text("100%").tag(4)
+        }
         Picker(
             "Апскейл",
             selection: Binding(
                 get: { workspace.draft.upscaling },
-                set: { workspace.draft.upscaling = $0 })
+                set: {
+                    var next = workspace.draft
+                    next.upscaling = $0
+                    if $0 != .off, workspace.availableUpscalingTargets.contains(.display) {
+                        next.outputPreset = .display
+                    }
+                    workspace.draft = next
+                })
         ) {
             Text("Выкл").tag(UpscalingStrategy.off)
             Text("MetalFX").tag(UpscalingStrategy.metalFXSpatial)
