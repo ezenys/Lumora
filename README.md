@@ -262,3 +262,4 @@ Bug reports, capture-card compatibility notes, and pull requests are welcome!
 ## License
 
 PlayGlide is free software licensed under the **[GNU General Public License v3.0](LICENSE)**.
+
