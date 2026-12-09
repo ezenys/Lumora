@@ -1044,7 +1044,8 @@ final class PreviewImageRenderer {
                         | (staticContourGuard ? 512 : 0)
                         | (bilateralFlowRescue ? 1024 : 0)
                     var weights = SIMD4<Float>(
-                        recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
+                        recipe.phase, recipe.restoresStaticPixels ? 1 : 0,
+                        recipe.sharpenStrength * Float(EnhanceStore.current.generatedSharpenScale),
                         Float(recipe.motionSize.width))
                     var motionParams = SIMD4<Float>(
                         1 / Float(recipe.motionSize.width), 1 / Float(recipe.motionSize.height),
@@ -1158,7 +1159,8 @@ final class PreviewImageRenderer {
                 Self.hybridWindowAAEnabled ? 1 : 0),
             offsets: SIMD4<Float>(srcA.chromaOffset.x, srcA.chromaOffset.y, srcB.chromaOffset.x, srcB.chromaOffset.y),
             weights: SIMD4<Float>(
-                recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
+                recipe.phase, recipe.restoresStaticPixels ? 1 : 0,
+                        recipe.sharpenStrength * Float(EnhanceStore.current.generatedSharpenScale),
                 Float(qualityFlags)),
             post: SIMD4<Float>(rcasStrength, postFlags, 0, 0))
         encoder.setRenderPipelineState(pipeline)
@@ -2417,6 +2419,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private let vrrHarmonicPacingEnabled = PreviewDisplayTiming.vrrHarmonicPacingEnabled
     private let imageRenderer: PreviewImageRenderer?
     private let enhancePass: EnhancePass?
+    private var lastGeneratedFrameAt: Double = 0
     private var requestedFrameRateRange: PreviewFrameRateRange?
     private var maximumFPS: Float = 0
     private var active = false
@@ -2674,7 +2677,10 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         do {
             imageRenderer.hdr10ReferencePQOverride = drawableContainer.referencePQ
             let fallbacksBefore = imageRenderer.deferredHybridFallbacks
-            let enhanceParams = EnhanceStore.current
+            var enhanceParams = EnhanceStore.current
+            // The stabilizer only matters while frame generation is mixing real and generated frames.
+            if frame.generated { lastGeneratedFrameAt = mediaHostTime() }
+            if mediaHostTime() - lastGeneratedFrameAt > 0.5 { enhanceParams.fgStabilize = 0 }
             let sdrBoostActive = drawableContainer.sdrBoost && effectiveLinearEDR && !wantsHDR10
             let neuralSize = enhancePass?.neuralSourceSize(for: frame, params: enhanceParams)
             let needsEnhance = sdrBoostActive || neuralSize != nil || !enhanceParams.isPassIdentity
@@ -2690,7 +2696,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 enhancePass.encode(
                     source: enhanceTarget, destination: texture, containerMode: containerMode,
                     params: enhanceParams, neural: neuralSize != nil, headroom: Float(displayEDRHeadroom),
-                    command: command)
+                    generated: frame.generated, command: command)
             }
             let fallbackDelta = imageRenderer.deferredHybridFallbacks - fallbacksBefore
             if fallbackDelta > 0 {
@@ -2822,6 +2828,11 @@ struct EnhanceParams: Codable, Sendable, Equatable {
     var upscaler: EnhanceUpscaler = .system
     var deband: Double = 0
     var hdrBoost: Double = 0
+    /// Lumora: evens out real vs generated frames so frame generation does not shimmer (0 = off, 1 = max).
+    var fgStabilize: Double = 0.5
+
+    /// Sharpening multiplier for interpolated frames (VT midpoints are softer and noisier than real frames).
+    var generatedSharpenScale: Double { enabled ? max(0, 1 - fgStabilize) : 1 }
 
     /// Super Sampling presets (sharpen, antiAlias): Off, Low, Medium, High, Ultra.
     /// Sharpen 0.5 equals the strongest setting of the first build; 1.0 is twice as strong.
@@ -2834,7 +2845,7 @@ struct EnhanceParams: Codable, Sendable, Equatable {
                 && abs(contrast - 1) < 0.001 && abs(gamma - 1) < 0.001 && abs(saturation - 1) < 0.001
                 && abs(vibrance) < 0.001 && abs(temperature) < 0.001 && abs(tint) < 0.001
                 && abs(shadows) < 0.001 && abs(highlights) < 0.001 && levels == .auto && colorSpace != .vivid
-                && deband < 0.001)
+                && deband < 0.001 && fgStabilize < 0.001)
     }
 
     var wantsSDRBoost: Bool { enabled && hdrBoost > 0.001 }
@@ -2854,6 +2865,34 @@ struct EnhanceParams: Codable, Sendable, Equatable {
         case .standard: return CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
         case .displayP3, .vivid, .adobeRGB: return CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
         }
+    }
+}
+
+extension EnhanceParams {
+    /// Tolerant decoding: settings saved by older builds keep working when new fields are added.
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = EnhanceParams()
+        self = d
+        sharpen = (try? c.decodeIfPresent(Double.self, forKey: .sharpen)) ?? d.sharpen
+        antiAlias = (try? c.decodeIfPresent(Double.self, forKey: .antiAlias)) ?? d.antiAlias
+        exposure = (try? c.decodeIfPresent(Double.self, forKey: .exposure)) ?? d.exposure
+        brightness = (try? c.decodeIfPresent(Double.self, forKey: .brightness)) ?? d.brightness
+        contrast = (try? c.decodeIfPresent(Double.self, forKey: .contrast)) ?? d.contrast
+        gamma = (try? c.decodeIfPresent(Double.self, forKey: .gamma)) ?? d.gamma
+        saturation = (try? c.decodeIfPresent(Double.self, forKey: .saturation)) ?? d.saturation
+        vibrance = (try? c.decodeIfPresent(Double.self, forKey: .vibrance)) ?? d.vibrance
+        temperature = (try? c.decodeIfPresent(Double.self, forKey: .temperature)) ?? d.temperature
+        tint = (try? c.decodeIfPresent(Double.self, forKey: .tint)) ?? d.tint
+        shadows = (try? c.decodeIfPresent(Double.self, forKey: .shadows)) ?? d.shadows
+        highlights = (try? c.decodeIfPresent(Double.self, forKey: .highlights)) ?? d.highlights
+        levels = (try? c.decodeIfPresent(EnhanceLevels.self, forKey: .levels)) ?? d.levels
+        colorSpace = (try? c.decodeIfPresent(EnhanceColorSpace.self, forKey: .colorSpace)) ?? d.colorSpace
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? d.enabled
+        upscaler = (try? c.decodeIfPresent(EnhanceUpscaler.self, forKey: .upscaler)) ?? d.upscaler
+        deband = (try? c.decodeIfPresent(Double.self, forKey: .deband)) ?? d.deband
+        hdrBoost = (try? c.decodeIfPresent(Double.self, forKey: .hdrBoost)) ?? d.hdrBoost
+        fgStabilize = (try? c.decodeIfPresent(Double.self, forKey: .fgStabilize)) ?? d.fgStabilize
     }
 }
 
@@ -3343,7 +3382,7 @@ final class EnhancePass {
     @discardableResult
     func encode(
         source: any MTLTexture, destination: any MTLTexture, containerMode: Int, params: EnhanceParams,
-        neural: Bool, headroom: Float, command: any MTLCommandBuffer
+        neural: Bool, headroom: Float, generated: Bool = false, command: any MTLCommandBuffer
     ) -> Bool {
         guard let state = pipeline(for: destination.pixelFormat) else { return false }
         let bt2020 = containerMode == 1 || containerMode == 2
@@ -3376,7 +3415,9 @@ final class EnhancePass {
                 params.colorSpace == .vivid ? 1 : 0),
             e: SIMD4(1 / max(1, fitW), 1 / max(1, fitH), fitX, fitY),
             f: SIMD4(fitW, fitH, upscaledLuma == nil ? 0 : 1, params.enabled ? Float(params.deband) : 0),
-            g: SIMD4(params.wantsSDRBoost ? Float(params.hdrBoost) : 0, max(1, headroom), 0, 0))
+            g: SIMD4(
+                params.wantsSDRBoost ? Float(params.hdrBoost) : 0, max(1, headroom),
+                params.enabled ? Float(params.fgStabilize) : 0, generated ? 1 : 0))
         encoder.setRenderPipelineState(state)
         encoder.setFragmentTexture(source, index: 0)
         encoder.setFragmentTexture(upscaledLuma ?? source, index: 1)
@@ -3566,6 +3607,17 @@ final class EnhancePass {
         // Slider 0..1: the first half is the CAS range (0.5 == CAS maximum), the second half adds an
         // extra detail boost on top, so 1.0 is roughly twice as strong as 0.5.
         float sharp = u.a.x;
+        // ---- Lumora frame-generation stabilizer: make real and generated frames look alike ----
+        float stab = u.g.z;
+        if (stab > 0.001f) {
+            if (u.g.w > 0.5f) {
+                sharp *= (1.0f - stab);
+            } else {
+                float3 soft = (rgb * 4.0f + cN + cS + cE + cW) * 0.125f;
+                rgb = mix(rgb, soft, stab * 0.55f);
+                sharp *= (1.0f - stab * 0.5f);
+            }
+        }
         if (sharp > 0.001f) {
             float casAmount = saturate(sharp * 2.0f);
             float boost = saturate(sharp * 2.0f - 1.0f);
